@@ -910,6 +910,12 @@ impl Config {
                 "control.raft_tls_require_client_cert requires raft_tls_client_cert/key".into(),
             ));
         }
+        if self.control.raft_tls_client_cert.is_some() && self.control.raft_tls_cert.is_none() {
+            return Err(ConfigError::Invalid(
+                "control.raft_tls_client_cert requires raft_tls_cert/key; refusing a silent HTTP fallback"
+                    .into(),
+            ));
+        }
         if self.control.raft_dir.is_some() {
             if self
                 .control
@@ -1612,6 +1618,11 @@ raft_secret = "raft-secret"
         assert!(Config::from_toml(&with_cert).is_err());
         let with_client = format!("{base}raft_tls_require_client_cert = true\n");
         assert!(Config::from_toml(&with_client).is_err());
+        let client_only = format!(
+            "{base}raft_tls_client_cert = \"/tmp/client.pem\"\nraft_tls_client_key = \"/tmp/client.key\"\n"
+        );
+        let error = Config::from_toml(&client_only).unwrap_err().to_string();
+        assert!(error.contains("silent HTTP fallback"), "{error}");
         let ok = format!("{base}raft_tls_cert = \"/tmp/c.pem\"\nraft_tls_key = \"/tmp/k.pem\"\n");
         assert!(Config::from_toml(&ok).is_ok());
     }

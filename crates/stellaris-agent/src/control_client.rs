@@ -578,6 +578,11 @@ fn apply_members(
     for member in members {
         if let Ok(node) = member.node_id.parse::<NodeId>() {
             known.insert(node);
+            state
+                .revoked
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&node);
             if let Some(transport) = transport {
                 // A member that is present again (or whose revision changed)
                 // must be allowed to reconnect after a prior revoke.
@@ -624,6 +629,11 @@ fn apply_members(
     for member in revoked {
         if let Ok(node) = member.node_id.parse::<NodeId>() {
             let floor = member.revision.saturating_add(1);
+            state
+                .revoked
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(node);
             state.observe_revision(node, floor);
             tracing::warn!(peer = %node.short(), revision = member.revision, "controller revoked member");
             match transport {

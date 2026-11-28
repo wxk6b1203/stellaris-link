@@ -68,14 +68,14 @@
 | P2-03 | 静态 overlay 不校验 CIDR/冲突（enroll/grants 两条路径） | S-3 | 部分（CIDR/update_grants 已加） |
 | P2-04 | `admin_secret` 缺省回落 member secret | S-4 | 已缓解：启动告警；部署必须显式配置 admin_secret 才能完全分权 |
 | P2-05 | 非 Raft 快照 epoch 用启动副本，revoke bump 不反映 | S-5 | 弃用 |
-| P2-06 | 撤销后本地 LSA DB 不清理，旧路由最多残留 30s | S-6 | 开放 |
+| P2-06 | 撤销后本地 LSA DB 不清理，旧路由最多残留 30s | S-6 | **已修**：`apply_members` 写 revoked 集合，link-state 每秒清理 tombstone 的 LSA/签名/floor 并重算 |
 | P2-07 | 被撤销节点无法重新审批（reinstate 已补） | S-7 | 已修（P1-09） |
 | P2-08 | HMAC 快照共享 secret 即签发权 + 非恒时比较 | S-8 | 开放（legacy 模式） |
 | P2-09 | enroll 签名不覆盖 auto/pool/addrs，无 nonce/时间戳 | S-9 | **已修**：Ed25519 payload 改为覆盖 network/node/overlay/zone/auto/pool/addrs/issued_at/nonce 的 JSON；server 拒绝 ±5min 外时间戳和空/超长 nonce（nonce 未做重放缓存） |
-| P2-10 | CLI 离线签发临时文件非 O_EXCL/O_NOFOLLOW | S-10 | 开放 |
+| P2-10 | CLI 离线签发临时文件非 O_EXCL/O_NOFOLLOW | S-10 | **已修**：唯一临时名 + `create_new(true)`，不跟随已存在路径/符号链接 |
 | P2-11 | LSA 签名载荷未绑定 network_id | S 附注 | **已修**：sign/verify 增加 network 参数，跨网络签名测试拒绝 |
-| P2-12 | discovery UDP/mDNS 无认证/无上限/无淘汰 | T-12 | 开放 |
-| P2-13 | 共享 secret 下 admin/member 权限未真正分离 | S-4/R | 开放 |
+| P2-12 | discovery UDP/mDNS 无认证/无上限/无淘汰 | T-12 | **已修（限流/校验）**：UDP 限制 4KiB、每源 1s 一条、要求 announced addr 含发送方 IP；mDNS 事件每节点 1s 一条；动态 peer 受 P2-35 上限/TTL 约束 |
+| P2-13 | 共享 secret 下 admin/member 权限未真正分离 | S-4/R | **已修（生产 fail-closed）**：未配置 `admin_secret` 时生产模式 admin 端点返回 401，不再回退 member secret；单测构建保留 legacy 路径 |
 
 ### 2.2 控制面 / Raft / 持久化
 
@@ -83,14 +83,14 @@
 |---|---|---|---|
 | P2-14 | `Ack` 可回退；DenyAdmission 对已有成员无效且 generation 不变 | R-1 | **已修**：ACK 只接受更大的 `(epoch,generation)`；Deny 也移除已批准成员、释放租约、bump revision/generation |
 | P2-15 | 非 Raft LSA TTL 忽略配置、legacy members 自授权前缀、无 leader fence | R-2 | 弃用 |
-| P2-16 | release/reserve/delete_pool 破坏 member↔lease 不变量 | R-3 | 部分（lease 校验已加） |
+| P2-16 | release/reserve/delete_pool 破坏 member↔lease 不变量 | R-3 | **已修**：member 的 lease 不能直接 release；reserve 会同步 member overlay/revision；delete_pool 即使 force 也拒绝仍有 member lease 的 pool |
 | P2-17 | `AllocStrategy` 是死配置；IPv6 探测可能 4096 次失败 | R-4/D-24 | 开放 |
 | P2-18 | snapshot transfer 只按 total+checksum 去重、先删后验、512MB 预分配、阻塞 IO | R-5 | **已修（关键）**：不再按 total 预分配；去重同时比较 vote/meta；先校验 size/checksum 再删除 transfer；chunk 持久化仍是同步 IO（P3） |
 | P2-19 | `install_snapshot` 先改内存后写盘，失败不回滚 | R-6 | **已修**：先原子写 state 文件，成功后才替换内存；WAL 截断失败只告警，重启按 last_applied 跳过旧条目 |
 | P2-20 | 动态 membership 吞 add_learner 错误、无 CAS、无 leader hint | R-7 | **已修**：新增 `expected_voters` CAS；新 learner 失败直接返回；follower ForwardToLeader 返回 503 + `x-stellaris-raft-leader` |
-| P2-21 | `/v1/status.routes` 不含 controller 路由；读端点不 linearize；member 可见 admin 元数据 | R-8 | 开放 |
+| P2-21 | `/v1/status.routes` 不含 controller 路由；读端点不 linearize；member 可见 admin 元数据 | R-8 | **已修**：status 返回 local/member/controller/total 路由；model 对 member 脱敏（隐藏 leases/acks/pools/pending）且先 linearize |
 | P2-22 | 非 Raft command log 半行粘连、members/lsas/acks 无 fsync | R-9 | 弃用 |
-| P2-23 | 只配 raft client cert 时静默退回 HTTP Raft；raft_bind 临时端口；pending admission 无上限 | R-10 | 开放 |
+| P2-23 | 只配 raft client cert 时静默退回 HTTP Raft；raft_bind 临时端口；pending admission 无上限 | R-10 | **已修**：client cert 必须配 server TLS；生产模式 raft_bind 必须显式非 0 端口；pending admissions 上限 256 |
 | P2-24 | `/readyz` 对失去 quorum 的旧 leader 仍返回 ready | R-11 | **已修**：leader 必须持有 `last_quorum_acked` 且在 `2×election_timeout_max` 内；单节点/ follower 不受影响 |
 | P2-25 | 非 Raft controller 无 quorum/durable generation | S-2 | 弃用（启动告警） |
 
@@ -105,10 +105,10 @@
 | P2-30 | 双 relay 快速清理依赖 `routing.link_state=true` | T-5 | 开放 |
 | P2-31 | send 不尝试更大 MTU 的 standby link | T-6 | 开放 |
 | P2-32 | accept loop 串行握手/认证，可被慢连接 HOL 阻塞 | T-9 | **已修**：每个 inbound 握手/认证独立 task，accept loop 不再等待 |
-| P2-33 | blocked 检查 TOCTOU（认证后/insert 前不复检） | T-10 | 部分（连接锁清理已加） |
+| P2-33 | blocked 检查 TOCTOU（认证后/insert 前不复检） | T-10 | **已修**：insert_conn 在连接锁内复检 blocked；close_peer 改为先清 link、再置 tombstone、再清一次，避免锁序死锁 |
 | P2-34 | `install_grant` 无 revision 单调，双 link 并发旧凭据可覆盖 | T-11 | **已修**：只接受更高 revision；同 revision 保留已安装 grant；旧 revision 忽略 |
-| P2-35 | 动态 peer 无上限/无 TTL/无原子 add_peer | T-12 | 开放 |
-| P2-36 | inbound peer 未写入 registry，LSA/API 不显示单向连接 | T-13 | 开放 |
+| P2-35 | 动态 peer 无上限/无 TTL/无原子 add_peer | T-12 | **已修**：动态 peer 上限 128、按 NodeId 原子准入、300s 无 link/无刷新淘汰；配置 peer 不计入 |
+| P2-36 | inbound peer 未写入 registry，LSA/API 不显示单向连接 | T-13 | **已修**：认证后的 inbound 连接先 upsert 占位 PeerState，再 mark path/connected |
 | P2-37 | 快照过滤未连接下一跳后不再补装（已改为 FIB 过滤，保路由） | T-15 | 已修（P1-20 顺带） |
 | P2-38 | 控制客户端无 HTTP/iroh 超时，controller 半死卡住续签 | T-16 | **已修**：HTTP connect 5s / total 10s；iroh control request 60s timeout |
 | P2-39 | LSA seq 用墙钟，时钟回拨被旧 LSA 挡住；peer.relay_url 未预解析；transport 无 shutdown | T-17 | 开放 |
@@ -124,7 +124,7 @@
 | P2-44 | IPv4 重组 total_length 截断/越界载荷 | D-4 | **已修**：payload 按 total_length 截断，total>packet/小于 IHL 丢弃；单测 padding |
 | P2-45 | IPv6 只拒绝同 offset，不拒绝部分重叠/非 8 字节对齐 | D-5 | **已修**：任意区间重叠拒绝；more 片段 payload 必须 8 字节对齐 |
 | P2-46 | IPv6 扩展头在 Fragment 前时绕过应用层重组 | D-6 | **已修**：解析 Hop-by-Hop/Routing/Dest/AH 链定位 Fragment，重组后保留扩展头并修正 Next Header/总长 |
-| P2-47 | ACL reject 引用最后一个分片而非重组报文，ICMP 无法关联 | D-7 | 开放 |
+| P2-47 | ACL reject 引用最后一个分片而非重组报文，ICMP 无法关联 | D-7 | **已修**：ACL reject 引用完整重组后的 inner packet，而不是最后一个分片 |
 | P2-48 | fragment_cache 无 TTL，满 4096 整表清空 | D-8 | **已修**：ACL fragment cache 30s TTL，过期条目在查找/插入时淘汰 |
 | P2-49 | MTU monitor 初值/60s 低通窗口/无 datagram_too_large 指标 | D-9/D-10 | 开放 |
 | P2-50 | peer MTU 语义混用（max_datagram vs path MTU） | D-11 | 开放 |
@@ -196,7 +196,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| `cargo test --workspace` | 235 passed / 0 failed / 2 ignored（Linux 构建机） |
+| `cargo test --workspace` | 236 passed / 0 failed / 2 ignored（Linux 构建机） |
 | 3 机 controller HA + mTLS + failover | **通过**（leader 1→2，snapshot/failover 正常；test-real-3host-ha.sh） |
 | 3 机 IPv4 TUN overlay | **通过**（3/3、1000B/2000B 各 3/3，0% loss） |
 | 3 机 IPv6 TUN overlay | **通过**（1200B 3/3，0% loss） |
@@ -224,6 +224,13 @@
 | P2-20 membership CAS | **通过**：`test-controller-membership-cas.sh` leader stale CAS 409，follower 503 + leader header |
 | P2-28/29/32 传输 | **通过**：3host overlay/static/roaming、17MiB iroh snapshot、link-state reader 正常 |
 | P2-42..46 重组 | **通过**：netns reassembly + IPv4 options/padding、IPv6 overlap/对齐/扩展头单测 |
+| P2-12/35 discovery/动态 peer | **通过**：netns UDP/mDNS discovery；静态 mesh/roaming 回归 |
+| P2-13 权限分离 | **通过**：无 admin_secret 时 member 调 `/v1/ipam/leases` 返回 401，`/v1/model` 不含 leases |
+| P2-21 model 脱敏/linearize | **通过**：member 读取的 model 无 leases/acks/pools/pending；status 含 local/member/controller 路由数 |
+| P2-23 raft_bind/TLS | **通过**：raft_dir 无 raft_bind 启动失败；client cert 单独配置被 config 拒绝 |
+| P2-16 IPAM 不变量 | **单测 + 409**：release 被拒、force delete member pool 被拒 |
+| P2-06/36/47 | **通过**：撤销清理单测路径、inbound registry、ACL reject 完整重组包 |
+| 10.0.10.42 额外验证 | **通过**：Ubuntu 22.04/glibc 2.35 本机构建后，netns UDP discovery + application reassembly |
 | 3 机静态 mesh + 单边 rogue | **通过**（6 方向 connected/ping；较大 NodeId 侧 5s 后补拨号，rogue 被 allowlist 拒绝） |
 | 撤销后旧凭据/新成员 | **单测通过**（revoked tombstone 对未见节点设 floor+close；reinstate 后恢复） |
 | netns 套件 | **16/16 通过**（route-safety、acl-reject、reassembly、tun、3node、3node-controller、ipv6、nat44、nat66、mdns、discovery、raft-tls、raft-membership、iroh-large、persistence；3node-controller/ipv6 需 12–14s 收敛等待） |

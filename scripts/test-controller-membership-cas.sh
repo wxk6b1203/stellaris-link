@@ -23,6 +23,7 @@ cidr = "10.247.0.0/16"
 [control]
 bind = "127.0.0.1:$((49600 + i))"
 secret = "cas-secret"
+admin_secret = "cas-admin"
 raft_dir = "$DIR/n$i/raft"
 raft_id = $i
 raft_bind = "127.0.0.1:$((49610 + i))"
@@ -48,7 +49,7 @@ done
 LEADER=""
 for _ in $(seq 1 200); do
   for i in 1 2 3; do
-    body=$(curl -fsS -m 2 -H "x-stellaris-secret: cas-secret" "http://127.0.0.1:$((49600 + i))/v1/status" 2>/dev/null || true)
+    body=$(curl -fsS -m 2 -H "x-stellaris-secret: cas-admin" "http://127.0.0.1:$((49600 + i))/v1/status" 2>/dev/null || true)
     [[ -n "$body" ]] || continue
     if [[ "$(echo "$body" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("leader") or "")' 2>/dev/null)" == "$i" ]]; then LEADER=$i; break; fi
   done
@@ -61,7 +62,7 @@ echo "leader=$LEADER follower=$FOLLOWER"
 post() {
   local port=$1 body=$2
   curl -s -D "$DIR/headers" -o "$DIR/body" -w '%{http_code}' \
-    -H "x-stellaris-secret: cas-secret" -H 'content-type: application/json' \
+    -H "x-stellaris-secret: cas-admin" -H 'content-type: application/json' \
     --data "$body" "http://127.0.0.1:$port/v1/raft/membership"
 }
 STALE=$(post $((49600 + LEADER)) '{"voters":[{"id":1,"addr":"127.0.0.1:49611"}],"expected_voters":[999]}')

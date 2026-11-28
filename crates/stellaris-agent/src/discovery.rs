@@ -103,15 +103,34 @@ fn start_broadcast(state: AgentState, transport: Arc<IrohTransport>) {
     }
 
     tokio::spawn(async move {
-        let mut buf = [0u8; 8192];
+        let mut buf = [0u8; MAX_ANNOUNCE_BYTES];
+        let mut rate: HashMap<IpAddr, std::time::Instant> = HashMap::new();
         loop {
-            let Ok((n, _from)) = socket.recv_from(&mut buf).await else {
+            let Ok((n, from)) = socket.recv_from(&mut buf).await else {
                 break;
             };
+            if n > MAX_ANNOUNCE_BYTES {
+                continue;
+            }
+            if rate.len() >= MAX_RATE_ENTRIES {
+                rate.retain(|_, seen| seen.elapsed() < Duration::from_secs(60));
+            }
+            if let Some(seen) = rate.get(&from.ip())
+                && seen.elapsed() < SOURCE_MIN_INTERVAL
+            {
+                continue;
+            }
+            rate.insert(from.ip(), std::time::Instant::now());
             let Ok(announce) = serde_json::from_slice::<Announce>(&buf[..n]) else {
                 continue;
             };
             if !announce_matches_network(&announce, &state.network) {
+                continue;
+            }
+            // A broadcast announce must point at the sender's own address; a
+            // spoofed datagram cannot direct us to an arbitrary third party.
+            if !announce.addrs.iter().any(|addr| addr.ip() == from.ip()) {
+                debug!(source = %from, "ignoring discovery announce without sender address");
                 continue;
             }
             let Ok(node) = announce.node.parse::<NodeId>() else {
@@ -140,6 +159,11 @@ fn start_broadcast(state: AgentState, transport: Arc<IrohTransport>) {
 }
 
 const MDNS_SERVICE: &str = "_stellaris._udp.local.";
+/// Maximum accepted UDP announce payload.
+const MAX_ANNOUNCE_BYTES: usize = 4096;
+/// One accepted announce per source address per interval.
+const SOURCE_MIN_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_RATE_ENTRIES: usize = 1024;
 
 fn start_mdns(state: AgentState, transport: Arc<IrohTransport>) {
     let Some(first) = state.config.transport.advertise.first().copied() else {
@@ -218,6 +242,7 @@ fn start_mdns(state: AgentState, transport: Arc<IrohTransport>) {
         // add_peer() spawns a Tokio connect loop; expose the current runtime
         // to this std thread.
         let _runtime = runtime.enter();
+        let mut seen: HashMap<NodeId, std::time::Instant> = HashMap::new();
         while let Ok(event) = receiver.recv() {
             let ServiceEvent::ServiceResolved(service) = event else {
                 continue;
@@ -231,6 +256,15 @@ fn start_mdns(state: AgentState, transport: Arc<IrohTransport>) {
             if node == state.node_id || state.peers.get(&node).is_some() {
                 continue;
             }
+            if seen.len() >= MAX_RATE_ENTRIES {
+                seen.retain(|_, at| at.elapsed() < Duration::from_secs(60));
+            }
+            if let Some(at) = seen.get(&node)
+                && at.elapsed() < SOURCE_MIN_INTERVAL
+            {
+                continue;
+            }
+            seen.insert(node, std::time::Instant::now());
             let Some(network) = service.get_property_val_str("network") else {
                 continue;
             };

@@ -18,6 +18,11 @@ use crate::PeerRegistry;
 use crate::wire::{HEADER_LEN, MeshHeader, network_hash};
 
 pub const DATA_ALPN: &[u8] = b"stellaris/data/1";
+/// Upper bound on peers learned through LSA/discovery (configured peers are
+/// not counted). Bounds an unauthenticated announce flood.
+const MAX_DYNAMIC_PEERS: usize = 128;
+/// Dynamic peers with no live link and no refresh for this long are removed.
+const DYNAMIC_PEER_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug)]
 pub struct InboundPacket {
@@ -89,6 +94,8 @@ pub struct IrohTransport {
     blocked: Arc<RwLock<HashSet<NodeId>>>,
     /// Configured relays tried when reconnecting to a peer, in order.
     relay_fallbacks: Vec<RelayUrl>,
+    /// Last time a dynamic (LSA/discovery) peer was announced.
+    dynamic: Arc<RwLock<HashMap<NodeId, Option<std::time::Instant>>>>,
 }
 
 fn standby_listen_port(port: Option<u16>) -> Option<u16> {
@@ -344,6 +351,7 @@ impl IrohTransport {
                 .iter()
                 .filter_map(|url| url.parse().ok())
                 .collect(),
+            dynamic: Arc::new(RwLock::new(HashMap::new())),
         });
 
         // Accept loop per endpoint: authenticated iroh connection -> peer reader.
@@ -369,6 +377,20 @@ impl IrohTransport {
             });
         }
 
+        // Expire dynamic peers that stopped being announced and never got a
+        // live link; configured peers are not tracked here.
+        {
+            let transport = transport.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    transport.expire_dynamic_peers();
+                }
+            });
+        }
+
         // Connect loop per configured peer.
         for peer in config.peers.clone() {
             transport.add_peer(peer, true);
@@ -386,20 +408,48 @@ impl IrohTransport {
                 return false;
             }
         };
-        if !force && self.peers.get(&node).is_some() {
-            return false;
-        }
-        // Static mode is a closed allowlist: discovery/LSA must not introduce
-        // dynamic peers.
-        if self.config.network.auth.mode == AuthMode::Static && !self.static_keys.contains(&node) {
-            debug!(peer = %node.short(), "ignoring dynamic peer outside the static allowlist");
-            return false;
-        }
-        if self.is_blocked(node) && !force {
-            debug!(peer = %node.short(), "ignoring blocked peer");
-            return false;
-        }
-        if force {
+        if !force {
+            // Static mode is a closed allowlist: discovery/LSA must not
+            // introduce dynamic peers.
+            if self.config.network.auth.mode == AuthMode::Static
+                && !self.static_keys.contains(&node)
+            {
+                debug!(peer = %node.short(), "ignoring dynamic peer outside the static allowlist");
+                return false;
+            }
+            if self.is_blocked(node) {
+                debug!(peer = %node.short(), "ignoring blocked peer");
+                return false;
+            }
+            // Serialize admission of dynamic peers so a burst cannot exceed
+            // the cap or create two registrations for the same NodeId.
+            let mut dynamic = self.dynamic.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(seen) = dynamic.get_mut(&node) {
+                *seen = Some(std::time::Instant::now());
+                if self.peers.get(&node).is_some() {
+                    return false;
+                }
+            } else {
+                if self.peers.get(&node).is_some() {
+                    return false;
+                }
+                if dynamic.len() >= MAX_DYNAMIC_PEERS {
+                    // Retired entries are only kept so their connect loops can
+                    // observe expiry; evict one to admit a fresh announcement.
+                    if let Some(expired) = dynamic
+                        .iter()
+                        .find(|(_, seen)| seen.is_none())
+                        .map(|(node, _)| *node)
+                    {
+                        dynamic.remove(&expired);
+                    } else {
+                        debug!(peer = %node.short(), "dynamic peer cap reached");
+                        return false;
+                    }
+                }
+                dynamic.insert(node, Some(std::time::Instant::now()));
+            }
+        } else {
             self.allow_peer(node);
         }
         self.peers.upsert(crate::PeerState {
@@ -455,6 +505,48 @@ impl IrohTransport {
         true
     }
 
+    fn dynamic_expired(&self, node: NodeId) -> bool {
+        self.dynamic
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&node)
+            .is_some_and(|seen| seen.is_none_or(|seen| seen.elapsed() > DYNAMIC_PEER_TTL))
+    }
+
+    fn expire_dynamic_peers(&self) {
+        let stale: Vec<NodeId> = {
+            let dynamic = self.dynamic.read().unwrap_or_else(|e| e.into_inner());
+            dynamic
+                .iter()
+                .filter(|(_, seen)| seen.is_some_and(|seen| seen.elapsed() > DYNAMIC_PEER_TTL))
+                .map(|(node, _)| *node)
+                .collect()
+        };
+        for node in stale {
+            if self.has_any_link(node) {
+                if let Some(seen) = self
+                    .dynamic
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&node)
+                {
+                    *seen = Some(std::time::Instant::now());
+                }
+                continue;
+            }
+            if let Some(seen) = self
+                .dynamic
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&node)
+            {
+                *seen = None;
+            }
+            self.peers.remove(&node);
+            warn!(peer = %node.short(), "expired dynamic peer");
+        }
+    }
+
     fn is_blocked(&self, node: NodeId) -> bool {
         self.blocked
             .read()
@@ -483,6 +575,11 @@ impl IrohTransport {
     /// The peer is fenced and its connect/accept loops stay idle until a
     /// controller snapshot explicitly re-authorizes it.
     pub fn close_peer(&self, node: NodeId) {
+        // Do not hold the blocked lock while taking the connection lock:
+        // insert_conn checks blocked under conns, and the reverse order would
+        // deadlock. Drop links, publish the tombstone, then sweep once more so
+        // a link inserted between the two steps is also closed.
+        self.drop_links(node, b"revoked");
         self.blocked
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -612,6 +709,11 @@ impl IrohTransport {
     ) -> bool {
         let stable_id = conn.stable_id();
         let mut guard = self.conns.write().unwrap_or_else(|e| e.into_inner());
+        // Re-check under the connection lock: a revocation can land between
+        // authentication and insertion.
+        if self.is_blocked(node) {
+            return false;
+        }
         let links = guard.entry(node).or_default();
         let duplicate_role = links.links.iter().any(|link| link.role == role);
         let duplicate_relay = relay.is_some() && links.links.iter().any(|link| link.relay == relay);
@@ -634,6 +736,14 @@ impl IrohTransport {
         }
         let active = links.active == Some(index);
         drop(guard);
+        if let Some(seen) = self
+            .dynamic
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&node)
+        {
+            *seen = Some(std::time::Instant::now());
+        }
         info!(
             peer = %node.short(),
             stable_id,
@@ -926,6 +1036,10 @@ async fn connect_loop(
     let wait_for_smaller = local >= node;
     let mut waited = std::time::Duration::ZERO;
     loop {
+        if transport.dynamic_expired(node) {
+            debug!(peer = %node.short(), "dynamic peer expired");
+            return;
+        }
         if wait_for_smaller {
             if transport.has_any_link(node) {
                 tokio::time::sleep(Duration::from_secs(2)).await;

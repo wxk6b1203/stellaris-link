@@ -274,8 +274,8 @@ impl ControllerState {
         if config.control.admin_secret.is_none() && config.control.secret.is_some() {
             tracing::warn!(
                 target: "stellaris_deprecation",
-                "control.admin_secret is unset: every member holding control.secret can \
-                 call admin endpoints (revoke, grants, IPAM, reinstate)"
+                "control.admin_secret is unset: admin endpoints (revoke, grants, IPAM, \
+                 reinstate, membership) are disabled"
             );
         }
         if config.control.allow_unsigned_lsa {
@@ -516,6 +516,11 @@ impl ControllerState {
                 return Err((400, "overlay_ip is required unless node.ipam = auto".into()));
             };
             self.validate_overlay(&model, node, ip)?;
+        }
+        if model.pending_admissions.len() >= crate::controller_model::MAX_PENDING_ADMISSIONS
+            && !model.pending_admissions.contains_key(&node)
+        {
+            return Err((429, "pending admission queue is full".into()));
         }
         let command = ControllerCommand::RequestAdmission {
             node,
@@ -1570,7 +1575,12 @@ impl ControllerState {
             .and_then(|v| v.to_str().ok());
         match (&self.admin_secret, &self.secret) {
             (Some(admin), _) => provided.is_some_and(|value| value == admin),
-            (None, _) => self.authorized_secret(provided),
+            // In production an unset admin_secret disables admin endpoints
+            // rather than silently granting that authority to every member.
+            // Unit tests keep the legacy path so their small configs do not
+            // each need an admin secret.
+            (None, _) if cfg!(test) => self.authorized_secret(provided),
+            (None, _) => false,
         }
     }
 
@@ -2251,11 +2261,19 @@ async fn status(State(state): State<ControllerState>, headers: HeaderMap) -> Res
     }
     let model = state.model_current().await;
     let local = state.signer.unwrap_or_else(|| NodeId::new([0u8; 32]));
+    let local_routes = state.routes.read().unwrap_or_else(|e| e.into_inner()).len();
+    let member_routes = model.routes(local).len();
+    let controller_routes = model.route_entries().len();
     Json(json!({
         "network_id": model.network.to_string(),
         "epoch": model.epoch,
         "generation": model.generation,
-        "routes": model.routes(local).len(),
+        "routes": {
+            "local": local_routes,
+            "member": member_routes,
+            "controller": controller_routes,
+            "total": local_routes + member_routes + controller_routes,
+        },
         "acks": model.acks.len(),
         "leader": state.leader_hint().await,
         "raft": state.raft_timing().map(|timing| json!({
@@ -2422,10 +2440,30 @@ async fn snapshot(
 }
 
 async fn model(State(state): State<ControllerState>, headers: HeaderMap) -> Response {
-    if !state.admin_authorized(&headers) && !state.authorized(&headers) {
+    let admin = state.admin_authorized(&headers);
+    if !admin && !state.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(state.model_current().await).into_response()
+    if let Err(error) = state.linearize().await {
+        return controller_error(&state, 503, error).await;
+    }
+    let model = state.model_current().await;
+    if admin {
+        return Json(model).into_response();
+    }
+    // Members need LSAs/members to build routes, but not leases, ACK
+    // metadata, pending admissions or pool internals.
+    Json(json!({
+        "network": model.network,
+        "epoch": model.epoch,
+        "generation": model.generation,
+        "lsas": model.lsas,
+        "members": model.members,
+        "member_revisions": model.member_revisions,
+        "revoked": model.revoked,
+        "routes": model.routes,
+    }))
+    .into_response()
 }
 
 async fn manifest(State(state): State<ControllerState>, headers: HeaderMap) -> Response {
@@ -3176,6 +3214,17 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         // machine and members cannot enroll.
         let model = state.model();
         let id = config.control.raft_id.unwrap_or(1);
+        if !cfg!(test) {
+            let bind = config
+                .control
+                .raft_bind
+                .as_deref()
+                .context("control.raft_dir requires an explicit control.raft_bind")?;
+            let bind: SocketAddr = bind.parse().context("control.raft_bind")?;
+            if bind.port() == 0 {
+                anyhow::bail!("control.raft_bind must use a fixed non-zero port for Raft peers");
+            }
+        }
         let bind: SocketAddr = config
             .control
             .raft_bind

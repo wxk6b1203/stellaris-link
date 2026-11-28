@@ -71,6 +71,17 @@ pub async fn run(
         seq: AtomicU64::new(now_seq()),
     });
     service.publish_local();
+    {
+        let service = service.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                service.prune_revoked();
+            }
+        });
+    }
     info!(node = %state.node_id.short(), "link-state service started");
 
     {
@@ -281,6 +292,37 @@ impl Service {
                 (lsa, signature)
             })
             .collect()
+    }
+
+    fn prune_revoked(&self) {
+        let revoked: HashSet<NodeId> = self
+            .state
+            .revoked
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if revoked.is_empty() {
+            return;
+        }
+        let mut removed = false;
+        {
+            let mut db = self.db.write().unwrap_or_else(|e| e.into_inner());
+            for node in &revoked {
+                removed |= db.remove(*node);
+            }
+        }
+        if !removed {
+            return;
+        }
+        {
+            let mut signatures = self.signatures.write().unwrap_or_else(|e| e.into_inner());
+            let mut floor = self.seq_floor.write().unwrap_or_else(|e| e.into_inner());
+            for node in &revoked {
+                signatures.remove(node);
+                floor.remove(node);
+            }
+        }
+        self.recompute();
     }
 
     /// Drop stored signatures for LSAs that are no longer in the database.

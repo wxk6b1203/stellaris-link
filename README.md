@@ -30,6 +30,13 @@
 > `expected_voters` CAS 和 follower leader hint；inbound 握手/认证并发；LSA snapshot
 > 先启动 reader；IPv4 options/total_length、IPv6 扩展头/重叠/对齐等重组修复。
 >
+> **2026-11-28 权限/DoS 批次**：未配置 `admin_secret` 时生产环境 admin 端点直接
+> 401（不再回退 member secret）；Raft 必须有显式非 0 `raft_bind`，client cert 不能
+> 单独退回 HTTP；动态 peer 上限 128 + 300s TTL，discovery 限流并校验发送方地址；
+> `/v1/model` 对普通成员脱敏并 linearize；撤销立即清本地 LSA；member lease 不能被
+> 直接 release/force delete pool；inbound peer 入 registry；ACL reject quote 重组后的
+> 完整报文。
+>
 > **2026-11-25 入网收敛为单一凭据**：删除 PSK、join token、`admission` 的 legacy/allowlist；controller 签发带 `revision` 和过期时间的 `MembershipCredential`，peer 在 iroh 握手时用 `control.controller_keys` 验签；撤销 ≤10s 内断连并丢弃 grant/LSA；新增 `POST /v1/enroll` 与 `POST /v1/members/{node}/grants`。
 > 设计基线：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[PLAN.md](PLAN.md)。
 

@@ -65,6 +65,36 @@ impl PeerRegistry {
         })
     }
 
+    /// Ensure an authenticated inbound peer has a registry entry even if it
+    /// was not configured/discovered locally, so /v1/peers and LSA views show
+    /// the one-way connection.
+    pub fn ensure_inbound(&self, node: NodeId) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.entry(node).or_insert_with(|| PeerState {
+            node_id: node,
+            name: format!("inbound-{}", node.short()),
+            overlay_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            endpoint_id: node.to_string(),
+            advertised: Vec::new(),
+            zone: None,
+            connected: true,
+            path: None,
+            rtt_ms: None,
+            path_addr: None,
+            path_count: 0,
+            mtu: None,
+            path_changes: 0,
+        });
+    }
+
+    pub fn remove(&self, node: &NodeId) -> bool {
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(node)
+            .is_some()
+    }
+
     pub fn upsert(&self, peer: PeerState) {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.insert(peer.node_id, peer);

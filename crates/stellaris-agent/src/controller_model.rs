@@ -174,6 +174,8 @@ pub enum ControllerCommand {
     },
 }
 
+pub const MAX_PENDING_ADMISSIONS: usize = 256;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControllerModel {
     pub network: NetworkId,
@@ -369,16 +371,22 @@ impl ControllerModel {
                 {
                     false
                 } else {
-                    self.pending_admissions.insert(
-                        node,
-                        PendingAdmission {
-                            overlay_ip,
-                            auto,
-                            pool,
-                            zone,
-                        },
-                    );
-                    true
+                    if self.pending_admissions.len() >= MAX_PENDING_ADMISSIONS
+                        && !self.pending_admissions.contains_key(&node)
+                    {
+                        false
+                    } else {
+                        self.pending_admissions.insert(
+                            node,
+                            PendingAdmission {
+                                overlay_ip,
+                                auto,
+                                pool,
+                                zone,
+                            },
+                        );
+                        true
+                    }
                 }
             }
             ControllerCommand::ApproveAdmission {
@@ -465,7 +473,15 @@ impl ControllerModel {
                     return false;
                 }
                 let has_leases = self.leases.values().any(|lease| lease.pool == id);
-                if has_leases && !force {
+                // A force delete may clear orphan leases, but never strand an
+                // active member outside its address pool.
+                let member_lease = self.members.keys().any(|node| {
+                    self.node_leases
+                        .get(node)
+                        .and_then(|ip| self.leases.get(ip))
+                        .is_some_and(|lease| lease.pool == id)
+                });
+                if member_lease || (has_leases && !force) {
                     return false;
                 }
                 self.pools.remove(&id);
@@ -485,6 +501,9 @@ impl ControllerModel {
                     return false;
                 }
                 self.release_lease(node, 0);
+                if let Some(member) = self.members.get_mut(&node) {
+                    member.overlay_ip = Some(ip);
+                }
                 self.reservations.insert(
                     node,
                     Reservation {
@@ -506,9 +525,17 @@ impl ControllerModel {
                         reserved: true,
                     },
                 );
+                if self.members.contains_key(&node) {
+                    self.bump_revision(node);
+                }
                 true
             }
             ControllerCommand::ReleaseAddress { node, now } => {
+                // A member must keep an address lease; change it with revoke
+                // or reassign instead of releasing it underneath the member.
+                if self.members.contains_key(&node) {
+                    return false;
+                }
                 let had =
                     self.node_leases.contains_key(&node) || self.reservations.contains_key(&node);
                 self.release_lease(node, now);
@@ -1599,6 +1626,18 @@ mod tests {
             force: false,
             now: 200,
         }));
+        // Even force cannot delete a pool that still owns a member lease.
+        assert!(!model.apply(ControllerCommand::DeletePool {
+            id: "p".into(),
+            force: true,
+            now: 200,
+        }));
+        assert!(!model.pools.is_empty());
+        // Revoke removes the member and releases the lease; then force works.
+        assert!(model.apply(ControllerCommand::RevokeMember {
+            node: NodeId::new([1u8; 32]),
+            now: 200,
+        }));
         assert!(model.apply(ControllerCommand::DeletePool {
             id: "p".into(),
             force: true,
@@ -1717,5 +1756,37 @@ mod tests {
 
         pool.range = Some(("10.0.0.1".parse().unwrap(), "10.0.0.10".parse().unwrap()));
         assert!(model.apply(ControllerCommand::UpdatePool { pool }));
+    }
+    #[test]
+    fn member_lease_cannot_be_released_or_left_stranded_by_pool_delete() {
+        let mut model = ControllerModel::new(NetworkId::new(), 1);
+        model.apply(ControllerCommand::CreatePool {
+            pool: test_pool("p", "10.14.0.0/24", 60, 30),
+        });
+        let node = NodeId::new([3u8; 32]);
+        assert_eq!(
+            approve_auto(&mut model, node, 100),
+            Some("10.14.0.1".parse().unwrap())
+        );
+        assert!(!model.apply(ControllerCommand::ReleaseAddress { node, now: 200 }));
+        assert!(model.node_leases.contains_key(&node));
+        assert!(!model.apply(ControllerCommand::DeletePool {
+            id: "p".into(),
+            force: true,
+            now: 200,
+        }));
+        // Explicit reservation changes the member's overlay and bumps revision.
+        let before = model.member_revisions[&node];
+        assert!(model.apply(ControllerCommand::ReserveAddress {
+            node,
+            ip: "10.14.0.9".parse().unwrap(),
+            pool: Some("p".into()),
+            note: None,
+        }));
+        assert_eq!(
+            model.members[&node].overlay_ip,
+            Some("10.14.0.9".parse().unwrap())
+        );
+        assert!(model.member_revisions[&node] > before);
     }
 }

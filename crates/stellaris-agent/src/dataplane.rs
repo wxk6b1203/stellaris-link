@@ -954,7 +954,7 @@ async fn handle_inbound(
     // complete L4 header. Validate the mesh header, peer and source first:
     // unauthenticated/unknown or spoofed fragments must not occupy reassembly
     // state at all.
-    let framed = {
+    let (framed, acl_original) = {
         let payload = match inbound.packet.get(HEADER_LEN..) {
             Some(payload) => payload,
             None => {
@@ -997,7 +997,7 @@ async fn handle_inbound(
             reassembly.process(inbound.from, payload, std::time::Instant::now())
         };
         match outcome {
-            crate::reassembly::Outcome::Pass => inbound.packet.clone(),
+            crate::reassembly::Outcome::Pass => (inbound.packet.clone(), Some(payload.to_vec())),
             crate::reassembly::Outcome::Buffered => return,
             crate::reassembly::Outcome::Dropped(reason) => {
                 crate::stats::Stats::inc(&state.stats.frag_dropped);
@@ -1006,12 +1006,13 @@ async fn handle_inbound(
             }
             crate::reassembly::Outcome::Complete(inner) => {
                 crate::stats::Stats::inc(&state.stats.frag_reassembled);
+                let original = inner.clone();
                 let flow = PacketInfo::parse(&inner).map_or(0, |info| flow_hash(&info));
                 let header = MeshHeader::new(state.network, 64, flow);
                 let mut frame = Vec::with_capacity(HEADER_LEN + inner.len());
                 frame.extend_from_slice(&header.encode());
                 frame.extend_from_slice(&inner);
-                bytes::Bytes::from(frame)
+                (bytes::Bytes::from(frame), Some(original))
             }
         }
     };
@@ -1033,11 +1034,13 @@ async fn handle_inbound(
                 "acl denied" => {
                     // `inbound.packet` still carries the mesh header; ICMP
                     // must quote the inner IP packet only.
-                    let original = inbound
-                        .packet
-                        .get(HEADER_LEN..)
-                        .unwrap_or_default()
-                        .to_vec();
+                    let original = acl_original.clone().unwrap_or_else(|| {
+                        inbound
+                            .packet
+                            .get(HEADER_LEN..)
+                            .unwrap_or_default()
+                            .to_vec()
+                    });
                     if state.config.acl.deny_action == stellaris_types::AclDenyAction::Reject
                         && let Some(local) = state.local_overlay()
                         && let Some(icmp) = wire::icmp_admin_prohibited(&original, local)

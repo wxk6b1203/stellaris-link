@@ -45,6 +45,9 @@ pub struct AgentState {
     pub routes: Arc<RouteEngine>,
     pub peers: PeerRegistry,
     pub grants: membership::GrantMap,
+    /// Nodes explicitly revoked by the controller; link-state entries are
+    /// removed promptly instead of waiting for the LSA TTL.
+    pub revoked: Arc<RwLock<std::collections::HashSet<NodeId>>>,
     /// Our own controller-signed membership credential, when configured.
     pub credential: Arc<RwLock<Option<credential::SignedCredential>>>,
     /// Highest credential revision observed per node (replay fencing).
@@ -286,6 +289,7 @@ impl AgentState {
             routes,
             peers,
             grants: Arc::new(RwLock::new(HashMap::new())),
+            revoked: Arc::new(RwLock::new(std::collections::HashSet::new())),
             credential: Arc::new(RwLock::new(credential)),
             revisions: Arc::new(RwLock::new(revisions)),
             snapshot_floor: Arc::new(RwLock::new(snapshot_floor)),
