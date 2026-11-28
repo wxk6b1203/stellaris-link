@@ -85,7 +85,6 @@ pub struct FibViewHop {
 pub enum RouteView {
     Intent,
     Rib,
-    Fib,
 }
 
 #[derive(Clone, Debug)]
@@ -412,6 +411,24 @@ impl RouteEngine {
         )
     }
 
+    /// Graceful drain: keep the routes until `grace_secs`, then remove them.
+    pub fn drain_deferred(
+        self: &Arc<Self>,
+        node: NodeId,
+        grace_secs: u64,
+        dry_run: bool,
+    ) -> Result<ApplyResult, RoutingError> {
+        let result = self.drain(node, grace_secs, dry_run)?;
+        if !dry_run && grace_secs > 0 {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(grace_secs)).await;
+                let _ = engine.drain(node, 0, false);
+            });
+        }
+        Ok(result)
+    }
+
     pub fn routes(&self, view: RouteView) -> Vec<RouteEntry> {
         match view {
             RouteView::Intent => {
@@ -422,7 +439,6 @@ impl RouteEngine {
                 let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
                 guard.routes.clone()
             }
-            RouteView::Fib => Vec::new(),
         }
     }
 
@@ -657,9 +673,22 @@ fn apply_change(
                 .retain(|i| !(i.entry.prefix == *prefix && i.entry.pin));
         }
         RouteChange::Drain { node, grace_secs } => {
-            let _ = grace_secs;
-            inner.intents.retain(|i| i.entry.next_hop != *node);
-            warnings.push("drain removes all local intents via the node".into());
+            if *grace_secs == 0 {
+                inner.intents.retain(|i| i.entry.next_hop != *node);
+                warnings.push("drain removes all local intents via the node".into());
+            } else {
+                let until = now + time::Duration::seconds(*grace_secs as i64);
+                for intent in &mut inner.intents {
+                    if intent.entry.next_hop == *node {
+                        let expires = intent.entry.expires_at.map_or(until, |old| old.min(until));
+                        intent.entry.expires_at = Some(expires);
+                    }
+                }
+                warnings.push(format!(
+                    "drain of {} deferred for {grace_secs}s",
+                    node.short()
+                ));
+            }
         }
         RouteChange::Reset { prefix } => {
             if let Some(prefix) = prefix {
@@ -774,6 +803,23 @@ mod tests {
         let id = e.routes(RouteView::Intent)[0].id;
         e.delete(id, false).unwrap();
         assert!(e.lookup("10.0.0.5".parse().unwrap()).is_none());
+    }
+
+    #[test]
+    fn drain_grace_keeps_routes_until_removal() {
+        let e = engine();
+        let prefix: IpNet = "10.0.0.0/16".parse().unwrap();
+        e.add_static(prefix, peer(2), None, Some(10), None, false, None, "test")
+            .unwrap();
+        let result = e.drain(peer(2), 30, false).unwrap();
+        assert!(result.removed.is_empty());
+        let intents = e.routes(RouteView::Intent);
+        assert_eq!(intents.len(), 1);
+        assert!(intents[0].expires_at.is_some());
+        assert_eq!(e.routes(RouteView::Rib).len(), 1);
+        e.drain(peer(2), 0, false).unwrap();
+        assert!(e.routes(RouteView::Intent).is_empty());
+        assert!(e.routes(RouteView::Rib).is_empty());
     }
 
     #[test]

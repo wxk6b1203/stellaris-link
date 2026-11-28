@@ -65,7 +65,7 @@
 |---|---|---|---|
 | P2-01 | 启动加载 `credential.json` 不验签/不查过期，bootstrap 检查被它满足 | S-1 | **已修**：`load_credential` 后用 `SignedCredential::verify` 校验 network/node/Ed25519/expiry/controller_keys；`cached_credential_signature_expiry_and_trust_anchor_are_enforced` |
 | P2-02 | `controller_keys` 大小写敏感字符串比较，大写 hex 导致快照全拒 | S-2 | **已修**：统一 parse 成 `NodeId` 比较；`controller_key_hex_comparison_is_case_insensitive` |
-| P2-03 | 静态 overlay 不校验 CIDR/冲突（enroll/grants 两条路径） | S-3 | 部分（CIDR/update_grants 已加） |
+| P2-03 | 静态 overlay 不校验 CIDR/冲突（enroll/grants 两条路径） | S-3 | **已修**：config 校验 control.members 的 CIDR/重复 overlay；enroll/approve/grants/reinstate/reserve 统一 `validate_overlay` |
 | P2-04 | `admin_secret` 缺省回落 member secret | S-4 | 已缓解：启动告警；部署必须显式配置 admin_secret 才能完全分权 |
 | P2-05 | 非 Raft 快照 epoch 用启动副本，revoke bump 不反映 | S-5 | 弃用 |
 | P2-06 | 撤销后本地 LSA DB 不清理，旧路由最多残留 30s | S-6 | **已修**：`apply_members` 写 revoked 集合，link-state 每秒清理 tombstone 的 LSA/签名/floor 并重算 |
@@ -126,27 +126,27 @@
 | P2-46 | IPv6 扩展头在 Fragment 前时绕过应用层重组 | D-6 | **已修**：解析 Hop-by-Hop/Routing/Dest/AH 链定位 Fragment，重组后保留扩展头并修正 Next Header/总长 |
 | P2-47 | ACL reject 引用最后一个分片而非重组报文，ICMP 无法关联 | D-7 | **已修**：ACL reject 引用完整重组后的 inner packet，而不是最后一个分片 |
 | P2-48 | fragment_cache 无 TTL，满 4096 整表清空 | D-8 | **已修**：ACL fragment cache 30s TTL，过期条目在查找/插入时淘汰 |
-| P2-49 | MTU monitor 初值/60s 低通窗口/无 datagram_too_large 指标 | D-9/D-10 | 开放 |
-| P2-50 | peer MTU 语义混用（max_datagram vs path MTU） | D-11 | 开放 |
-| P2-51 | ICMP PTB 对全部 ICMP 不回，`is_icmp_error` 固定偏移 | D-12 | 开放 |
-| P2-52 | `effective_mtu` 32B 余量与 `path_mtu` 不一致 | D-13 | 部分（path_mtu 已改） |
+| P2-49 | MTU monitor 初值/60s 低通窗口/无 datagram_too_large 指标 | D-9/D-10 | **已修**：初值按当前 max_datagram 计算，保留 60s 下限窗口，新增 mtu_changes/mtu_current/datagram_too_large/mtu_ptb_sent 指标 |
+| P2-50 | peer MTU 语义混用（max_datagram vs path MTU） | D-11 | **已修**：`effective_mtu` 与 `path_mtu` 统一按 `max_datagram - HEADER_LEN`；文档标明 PeerState.mtu 是 QUIC application datagram |
+| P2-51 | ICMP PTB 对全部 ICMP 不回，`is_icmp_error` 固定偏移 | D-12 | **已修**：按 IPv4 IHL/IPv6 扩展头定位 ICMP；只抑制 ICMP error，Echo 可收 PTB |
+| P2-52 | `effective_mtu` 32B 余量与 `path_mtu` 不一致 | D-13 | **已修**：去掉额外 32B，统一 mesh header 开销 |
 | P2-53 | 路由回收只在 Drop；macOS 安装失败无日志 | D-14 | 开放 |
 | P2-54 | 逐前缀 fork `ip route`，30s 全量重算 | D-15 | 开放 |
 | P2-55 | 替换外部路由后不恢复原路由 | D-16 | 开放 |
 | P2-56 | 路由 owner 用字符串子串匹配 | D-17 | 开放 |
 | P2-57 | peer 掉线不撤路由（FIB 已过滤，路由仍保留） | D-18 | 部分（P1-20） |
-| P2-58 | 运行期 policy 更新后 per-class caps 仍用启动快照 | D-19 | 开放 |
-| P2-59 | QoS 分类依赖端口，非首片 DSCP 不一致 | D-20 | 开放 |
-| P2-60 | 出入/中转共用一个 token bucket | D-21 | 开放 |
-| P2-61 | 计数器缺字节/route_miss/ttl/datagram_too_large/per-class | D-22 | 开放 |
+| P2-58 | 运行期 policy 更新后 per-class caps 仍用启动快照 | D-19 | **已修**：egress worker 每次入队读取当前 Policy 的 class caps |
+| P2-59 | QoS 分类依赖端口，非首片 DSCP 不一致 | D-20 | **已修**：首片 class 写入 fragment cache，后续无端口分片复用同一 class |
+| P2-60 | 出入/中转共用一个 token bucket | D-21 | **已修**：QosDirection::{Inbound,Outbound,Transit} 各自独立 bucket |
+| P2-61 | 计数器缺字节/route_miss/ttl/datagram_too_large/per-class | D-22 | **已修**：新增 bytes/route_miss/ttl/datagram_too_large/mtu_ptb/mtu_changes/current/qos_class_limited |
 | P2-62 | `burst_bytes < 包长` 时该类永久 100% 丢包 | D-23 | **已修**：容量取 `max(burst, packet)`，首次填满；`qos_byte_shaper_allows_a_packet_larger_than_burst` |
 | P2-63 | `AllocStrategy` 死配置；IPv4 线性扫描 O(n²) | D-24/D-26 | 开放 |
 | P2-64 | `UpdatePool` 可把 CIDR 改到不含现有租约 | D-25 | **已修**：状态机拒绝 CIDR/range/exclude 排除现有 lease 的更新；`update_pool_rejects_stranding_existing_leases` |
 | P2-65 | `PathHint`/`set_path_hint` no-op | D-27 | 开放 |
-| P2-66 | `routes(RouteView::Fib)` 恒空 | D-28 | 开放 |
+| P2-66 | `routes(RouteView::Fib)` 恒空 | D-28 | **已修**：移除空 Fib variant，`/v1/routes?view=fib` 直接走 `fib_view()` |
 | P2-67 | 每次路由变更全量克隆 intents + 重建 FIB | D-29 | 开放 |
-| P2-68 | `Drain` 忽略 grace_secs | D-30 | 开放 |
-| P2-69 | ARCHITECTURE/GAPS 与实际实现/测试相反 | D-31/D-32 | 开放（文档） |
+| P2-68 | `Drain` 忽略 grace_secs | D-30 | **已修**：grace>0 先保留 route 到 expiry，后台到期移除；grace=0 立即删除 |
+| P2-69 | ARCHITECTURE/GAPS 与实际实现/测试相反 | D-31/D-32 | **已修**：ARCHITECTURE 标注设计 vs 实现入口；GAPS 测试数字/关联文档更新 |
 
 ### 2.5 测试证据 / 脚本
 
@@ -196,7 +196,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| `cargo test --workspace` | 236 passed / 0 failed / 2 ignored（Linux 构建机） |
+| `cargo test --workspace` | 240 passed / 0 failed / 2 ignored（Linux 构建机） |
 | 3 机 controller HA + mTLS + failover | **通过**（leader 1→2，snapshot/failover 正常；test-real-3host-ha.sh） |
 | 3 机 IPv4 TUN overlay | **通过**（3/3、1000B/2000B 各 3/3，0% loss） |
 | 3 机 IPv6 TUN overlay | **通过**（1200B 3/3，0% loss） |
@@ -231,6 +231,9 @@
 | P2-16 IPAM 不变量 | **单测 + 409**：release 被拒、force delete member pool 被拒 |
 | P2-06/36/47 | **通过**：撤销清理单测路径、inbound registry、ACL reject 完整重组包 |
 | 10.0.10.42 额外验证 | **通过**：Ubuntu 22.04/glibc 2.35 本机构建后，netns UDP discovery + application reassembly |
+| MTU/PTB 批次 | **通过**：IPv6/1280 underlay TCP 1MiB；3host overlay 2000B 分片 ping 0% loss；reassembly 双向 |
+| QoS/指标批次 | **通过**：QoS 单测（方向 bucket、分片 class、超大 burst）+ status 新 counters；policy 运行期 caps |
+| P2-03/66/68/69 | **通过**：overlay 校验单测、Fib API 回归、drain grace 单测、文档更新 |
 | 3 机静态 mesh + 单边 rogue | **通过**（6 方向 connected/ping；较大 NodeId 侧 5s 后补拨号，rogue 被 allowlist 拒绝） |
 | 撤销后旧凭据/新成员 | **单测通过**（revoked tombstone 对未见节点设 floor+close；reinstate 后恢复） |
 | netns 套件 | **16/16 通过**（route-safety、acl-reject、reassembly、tun、3node、3node-controller、ipv6、nat44、nat66、mdns、discovery、raft-tls、raft-membership、iroh-large、persistence；3node-controller/ipv6 需 12–14s 收敛等待） |

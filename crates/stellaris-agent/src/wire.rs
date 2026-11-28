@@ -375,8 +375,8 @@ fn clamp_tcp(packet: &mut [u8], offset: usize, max_mss: u16, v4: bool) -> bool {
 /// Build an ICMP/ICMPv6 "packet too big" error addressed to the original source.
 pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr) -> Option<Vec<u8>> {
     let info = PacketInfo::parse(original)?;
-    if matches!(info.protocol, 1 | 58) {
-        return None; // never generate errors for errors
+    if is_icmp_error(original) {
+        return None; // never generate errors for errors, but ICMP Echo may get PTB
     }
     match (local, info.src) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -419,14 +419,65 @@ pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr) -> Option<Vec<u8>>
     }
 }
 
+/// Transport protocol and the offset of its first byte, walking IPv4 options
+/// and IPv6 extension headers.
+fn transport_offset(packet: &[u8]) -> Option<(u8, usize)> {
+    match packet.first()? >> 4 {
+        4 => {
+            let ihl = usize::from(packet[0] & 0x0f) * 4;
+            (ihl >= 20 && packet.len() >= ihl).then_some((packet[9], ihl))
+        }
+        6 if packet.len() >= 40 => {
+            let mut next = packet[6];
+            let mut offset = 40usize;
+            for _ in 0..8 {
+                match next {
+                    0 | 43 | 60 => {
+                        if packet.len() < offset + 2 {
+                            return None;
+                        }
+                        let length = (usize::from(packet[offset + 1]) + 1) * 8;
+                        if packet.len() < offset + length {
+                            return None;
+                        }
+                        next = packet[offset];
+                        offset += length;
+                    }
+                    51 => {
+                        if packet.len() < offset + 2 {
+                            return None;
+                        }
+                        let length = (usize::from(packet[offset + 1]) + 2) * 4;
+                        if packet.len() < offset + length {
+                            return None;
+                        }
+                        next = packet[offset];
+                        offset += length;
+                    }
+                    44 => {
+                        if packet.len() < offset + 8 {
+                            return None;
+                        }
+                        next = packet[offset];
+                        offset += 8;
+                    }
+                    _ => return Some((next, offset)),
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// True when the packet is itself an ICMP error (never answer those again).
-fn is_icmp_error(original: &[u8]) -> bool {
-    let Some(info) = PacketInfo::parse(original) else {
+pub(crate) fn is_icmp_error(original: &[u8]) -> bool {
+    let Some((protocol, offset)) = transport_offset(original) else {
         return true;
     };
-    match info.protocol {
-        1 => matches!(original.get(20), Some(3 | 4 | 5 | 11 | 12)),
-        58 => matches!(original.get(40), Some(1..=4)),
+    match protocol {
+        1 => matches!(original.get(offset), Some(3 | 4 | 5 | 11 | 12)),
+        58 => matches!(original.get(offset), Some(1..=4)),
         _ => false,
     }
 }
@@ -731,6 +782,38 @@ mod tests {
         let b = PacketInfo::parse(&rest).unwrap();
         assert_eq!(flow_hash(&a), flow_hash(&b));
     }
+    #[test]
+    fn icmp_echo_can_receive_ptb_but_icmp_errors_cannot() {
+        let mut echo = vec![0u8; 28];
+        echo[0] = 0x45;
+        echo[9] = 1;
+        echo[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        echo[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        echo[20] = 8; // echo request
+        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap()).is_some());
+        echo[20] = 3; // destination unreachable
+        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap()).is_none());
+
+        // IPv4 options move the ICMP type byte.
+        let mut options = vec![0u8; 32];
+        options[0] = 0x46;
+        options[9] = 1;
+        options[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        options[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        options[24] = 8;
+        assert!(icmp_too_big(&options, 1200, "10.0.0.2".parse().unwrap()).is_some());
+
+        let mut echo6 = vec![0u8; 48];
+        echo6[0] = 0x60;
+        echo6[6] = 58;
+        echo6[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
+        echo6[24..40].copy_from_slice(&"fd00::2".parse::<Ipv6Addr>().unwrap().octets());
+        echo6[40] = 128;
+        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap()).is_some());
+        echo6[40] = 1;
+        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap()).is_none());
+    }
+
     #[test]
     fn builds_ipv4_packet_too_big() {
         let mut orig = vec![0u8; 30];

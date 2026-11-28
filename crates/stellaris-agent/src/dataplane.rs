@@ -144,12 +144,14 @@ pub async fn start(
         );
     }
     let prefix_len = state.config.network.cidr.prefix_len();
-    // IPv6 requires a minimum MTU of 1280; IPv4 uses a conservative initial value.
-    let initial_mtu = if local_ip.is_ipv6() {
-        state.config.dataplane.mtu.max(1280)
-    } else {
-        state.config.dataplane.mtu.min(1100)
-    };
+    // Start at the real path capacity rather than the configured TUN MTU. A
+    // TUN larger than the path makes the kernel emit fragments the transport
+    // will reject (and then answer with PTB), especially for ping/DF traffic.
+    let initial_mtu = effective_mtu(
+        state.config.dataplane.mtu,
+        transport.max_datagram_size().unwrap_or(1200 + HEADER_LEN),
+        local_ip.is_ipv6(),
+    );
     let builder = DeviceBuilder::new().name(tun_name.clone()).mtu(initial_mtu);
     let dev = match local_ip {
         IpAddr::V4(ip) => builder
@@ -181,6 +183,7 @@ pub async fn start(
         dev.clone(),
         transport.clone(),
         state.config.dataplane.mtu,
+        state.stats.clone(),
         state.local_overlay().is_some_and(|ip| ip.is_ipv6()),
     );
     spawn_route_reconciler(
@@ -198,13 +201,7 @@ pub async fn start(
         let per_priority = state.config.qos.queue_depth_per_priority;
         let queue_bytes = state.config.qos.queue_bytes;
         let queue_bytes_per_priority = state.config.qos.queue_bytes_per_priority;
-        let class_caps: Vec<(Option<usize>, Option<usize>)> = state
-            .config
-            .qos
-            .classes
-            .iter()
-            .map(|class| (class.queue_depth, class.queue_bytes))
-            .collect();
+        let policy = state.policy.clone();
         let stats = state.stats.clone();
         tokio::spawn(async move {
             egress_worker(
@@ -214,7 +211,7 @@ pub async fn start(
                 per_priority,
                 queue_bytes,
                 queue_bytes_per_priority,
-                class_caps,
+                policy,
                 stats,
             )
             .await;
@@ -601,8 +598,11 @@ fn remove_os_route(_prefix: ipnet::IpNet, _tun: &str) {}
 /// the path-MTU logic instead.
 fn effective_mtu(configured_max: u16, max_datagram: usize, ipv6: bool) -> u16 {
     let floor = if ipv6 { 1280 } else { 576 };
+    // `max_datagram` is the QUIC application datagram limit; the mesh header
+    // is the only extra overhead before the inner IP packet. Keep this in sync
+    // with `path_mtu`, which uses the same subtraction.
     max_datagram
-        .saturating_sub(HEADER_LEN + 32)
+        .saturating_sub(HEADER_LEN)
         .min(configured_max as usize)
         .max(floor as usize) as u16
 }
@@ -621,10 +621,17 @@ fn spawn_mtu_monitor(
     dev: Arc<AsyncDevice>,
     transport: Arc<IrohTransport>,
     configured_max: u16,
+    stats: Arc<crate::stats::Stats>,
     ipv6: bool,
 ) {
     tokio::spawn(async move {
-        let mut current = configured_max.min(1100);
+        // Before the first connection the real path is unknown; start
+        // conservatively so the TUN never begins larger than the path.
+        let initial_datagram = transport.max_datagram_size().unwrap_or(1200 + HEADER_LEN);
+        let mut current = effective_mtu(configured_max, initial_datagram, ipv6);
+        stats
+            .mtu_current
+            .store(u64::from(current), std::sync::atomic::Ordering::Relaxed);
         let mut warned = false;
         // QUIC's initial datagram size is conservative and can dip to ~1200
         // when a path is revalidated. Lowering the TUN MTU immediately makes it
@@ -659,6 +666,10 @@ fn spawn_mtu_monitor(
                     Ok(()) => {
                         info!(from = current, to = target, "TUN MTU adjusted");
                         current = target;
+                        stats
+                            .mtu_current
+                            .store(u64::from(target), std::sync::atomic::Ordering::Relaxed);
+                        crate::stats::Stats::inc(&stats.mtu_changes);
                         if raised {
                             // PMTUD may have cached the old, smaller MTU.
                             flush_route_cache();
@@ -708,7 +719,7 @@ async fn egress_worker(
     per_priority_depth: Option<usize>,
     queue_bytes: Option<usize>,
     queue_bytes_per_priority: Option<usize>,
-    class_caps: Vec<(Option<usize>, Option<usize>)>,
+    policy: Arc<std::sync::RwLock<crate::policy::Policy>>,
     stats: Arc<crate::stats::Stats>,
 ) {
     let mut queue = BinaryHeap::new();
@@ -734,12 +745,16 @@ async fn egress_worker(
             queue_bytes_per_priority.is_some_and(|cap| current_bytes + frame_bytes > cap);
         let full_bytes = queue_bytes.is_some_and(|cap| *queued_bytes + frame_bytes > cap);
         let class_full = frame.class.is_some_and(|class| {
-            class_caps.get(class).is_some_and(|(depth, bytes)| {
-                depth.is_some_and(|cap| class_counts.get(&class).copied().unwrap_or(0) >= cap)
-                    || bytes.is_some_and(|cap| {
-                        class_bytes.get(&class).copied().unwrap_or(0) + frame_bytes > cap
-                    })
-            })
+            policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .class_queue_caps(class)
+                .is_some_and(|(depth, bytes)| {
+                    depth.is_some_and(|cap| class_counts.get(&class).copied().unwrap_or(0) >= cap)
+                        || bytes.is_some_and(|cap| {
+                            class_bytes.get(&class).copied().unwrap_or(0) + frame_bytes > cap
+                        })
+                })
         });
         if queue.len() >= queue_depth
             || full_priority
@@ -789,6 +804,9 @@ async fn egress_worker(
                 } else {
                     while let Some(frame) = queue.pop() {
                         if let Err(e) = transport.send(frame.next, frame.frame).await {
+                    if is_datagram_too_large(&e) {
+                        crate::stats::Stats::inc(&stats.datagram_too_large);
+                    }
                     debug!(peer = %frame.next.short(), error = %e, "egress send failed");
                 }
                     }
@@ -812,6 +830,9 @@ async fn egress_worker(
                 }
                 queued_bytes = queued_bytes.saturating_sub(frame.frame.len());
                 if let Err(e) = transport.send(frame.next, frame.frame).await {
+                    if is_datagram_too_large(&e) {
+                        crate::stats::Stats::inc(&stats.datagram_too_large);
+                    }
                     debug!(peer = %frame.next.short(), error = %e, "egress send failed");
                 }
             }
@@ -937,7 +958,12 @@ fn route_outbound_priority(
     let mut frame = Vec::with_capacity(HEADER_LEN + packet.len());
     frame.extend_from_slice(&header.encode());
     frame.extend_from_slice(&packet);
-    if policy.apply_qos(&mut frame[HEADER_LEN..], &info) == QosVerdict::RateLimited {
+    if policy.apply_qos(
+        &mut frame[HEADER_LEN..],
+        &info,
+        crate::policy::QosDirection::Outbound,
+    ) == QosVerdict::RateLimited
+    {
         crate::stats::Stats::inc(&state.stats.qos_rate_limited);
         return None;
     }
@@ -954,7 +980,7 @@ async fn handle_inbound(
     // complete L4 header. Validate the mesh header, peer and source first:
     // unauthenticated/unknown or spoofed fragments must not occupy reassembly
     // state at all.
-    let (framed, acl_original) = {
+    let (framed, acl_original, reassembled) = {
         let payload = match inbound.packet.get(HEADER_LEN..) {
             Some(payload) => payload,
             None => {
@@ -997,7 +1023,9 @@ async fn handle_inbound(
             reassembly.process(inbound.from, payload, std::time::Instant::now())
         };
         match outcome {
-            crate::reassembly::Outcome::Pass => (inbound.packet.clone(), Some(payload.to_vec())),
+            crate::reassembly::Outcome::Pass => {
+                (inbound.packet.clone(), Some(payload.to_vec()), false)
+            }
             crate::reassembly::Outcome::Buffered => return,
             crate::reassembly::Outcome::Dropped(reason) => {
                 crate::stats::Stats::inc(&state.stats.frag_dropped);
@@ -1012,20 +1040,31 @@ async fn handle_inbound(
                 let mut frame = Vec::with_capacity(HEADER_LEN + inner.len());
                 frame.extend_from_slice(&header.encode());
                 frame.extend_from_slice(&inner);
-                (bytes::Bytes::from(frame), Some(original))
+                (bytes::Bytes::from(frame), Some(original), true)
             }
         }
     };
-    match decide_inbound(state, inbound.from, &framed) {
+    match decide_inbound_inner(state, inbound.from, &framed, !reassembled) {
         InboundAction::Deliver(packet) => {
             crate::stats::Stats::inc(&state.stats.delivered);
+            state
+                .stats
+                .bytes_delivered
+                .fetch_add(packet.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if let Err(e) = dev.send(&packet).await {
                 debug!(error = %e, "TUN send failed");
             }
         }
         InboundAction::Forward { next, frame } => {
             crate::stats::Stats::inc(&state.stats.forwarded);
+            state.stats.bytes_forwarded.fetch_add(
+                frame.len().saturating_sub(HEADER_LEN) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if let Err(e) = transport.send(next, frame).await {
+                if is_datagram_too_large(&e) {
+                    crate::stats::Stats::inc(&state.stats.datagram_too_large);
+                }
                 debug!(peer = %next.short(), error = %e, "transit send failed");
             }
         }
@@ -1078,6 +1117,13 @@ async fn handle_inbound(
     }
 }
 
+fn is_datagram_too_large(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    text.contains("too large")
+        || text.contains("datagram too large")
+        || text.contains("max datagram")
+}
+
 fn select_connected<'a>(
     state: &AgentState,
     entry: &'a FibEntry,
@@ -1103,7 +1149,10 @@ fn path_mtu(state: &AgentState, peer: Option<&crate::PeerState>, packet: &[u8]) 
     // Do not clamp the *usable* path MTU to IPv6's 1280 floor. If the
     // underlay cannot carry 1296 bytes, holding 1280 here makes the PTB path
     // unreachable and clamps MSS to a segment that transport will drop.
-    path.map_or(configured, |mtu| configured.min(mtu)).max(576)
+    // `configured` bounds the local TUN, not the peer path. Once a peer MTU
+    // is known, use its underlay-derived value; capping it by a smaller local
+    // TUN would reject legitimate inbound packets and generate bogus PTBs.
+    path.unwrap_or(configured).max(576)
 }
 
 fn too_big_action(
@@ -1127,6 +1176,7 @@ fn too_big_action(
     let mut frame = Vec::with_capacity(HEADER_LEN + error.len());
     frame.extend_from_slice(&header.encode());
     frame.append(&mut error);
+    crate::stats::Stats::inc(&state.stats.mtu_ptb_sent);
     Some(InboundAction::Forward {
         next: next.node,
         frame: Bytes::from(frame),
@@ -1138,6 +1188,15 @@ pub fn decide_inbound(
     state: &AgentState,
     from: stellaris_types::NodeId,
     packet: &[u8],
+) -> InboundAction {
+    decide_inbound_inner(state, from, packet, true)
+}
+
+fn decide_inbound_inner(
+    state: &AgentState,
+    from: stellaris_types::NodeId,
+    packet: &[u8],
+    allow_oversized_ptb: bool,
 ) -> InboundAction {
     if packet.len() < HEADER_LEN {
         return InboundAction::Drop("short packet");
@@ -1166,10 +1225,11 @@ pub fn decide_inbound(
     if !crate::membership::inbound_source_allowed(state, from, info.src) {
         return InboundAction::Drop("spoofed source");
     }
-    if let Some(action) = too_big_action(state, payload, state.peers.get(&from).as_ref()) {
+    if allow_oversized_ptb
+        && let Some(action) = too_big_action(state, payload, state.peers.get(&from).as_ref())
+    {
         return action;
     }
-
     let Some(local) = state.local_overlay() else {
         return InboundAction::Drop("no local overlay IP");
     };
@@ -1208,8 +1268,12 @@ pub fn decide_inbound(
         let sender = state.peers.get(&from);
         let mtu = path_mtu(state, sender.as_ref(), &delivered);
         wire::clamp_tcp_mss(&mut delivered, mtu);
-        if policy.apply_qos(&mut delivered, &info) == QosVerdict::RateLimited {
+        let class = policy.qos_class_index(&info);
+        if policy.apply_qos(&mut delivered, &info, crate::policy::QosDirection::Inbound)
+            == QosVerdict::RateLimited
+        {
             crate::stats::Stats::inc(&state.stats.qos_rate_limited);
+            state.stats.qos_limited(class);
             return InboundAction::Drop("qos rate limit");
         }
         return InboundAction::Deliver(delivered);
@@ -1218,13 +1282,19 @@ pub fn decide_inbound(
     // Transit: decrement TTL and forward if a route exists.
     let mut forwarded = payload.to_vec();
     if !decrement_ttl(&mut forwarded) {
+        crate::stats::Stats::inc(&state.stats.ttl_expired);
         return InboundAction::Drop("ttl expired");
     }
-    if policy.apply_qos(&mut forwarded, &info) == QosVerdict::RateLimited {
+    let class = policy.qos_class_index(&info);
+    if policy.apply_qos(&mut forwarded, &info, crate::policy::QosDirection::Transit)
+        == QosVerdict::RateLimited
+    {
         crate::stats::Stats::inc(&state.stats.qos_rate_limited);
+        state.stats.qos_limited(class);
         return InboundAction::Drop("qos rate limit");
     }
     let Some(entry) = state.routes.lookup(info.dst) else {
+        crate::stats::Stats::inc(&state.stats.route_miss);
         return InboundAction::Drop("no transit route");
     };
     let Some(next) = select_connected(state, &entry, flow_hash(&info)) else {
@@ -1247,6 +1317,7 @@ pub fn decide_inbound(
             let mut frame = Vec::with_capacity(HEADER_LEN + error.len());
             frame.extend_from_slice(&header.encode());
             frame.extend_from_slice(&error);
+            crate::stats::Stats::inc(&state.stats.mtu_ptb_sent);
             return InboundAction::Forward {
                 next: from,
                 frame: Bytes::from(frame),
@@ -1614,7 +1685,7 @@ overlay_ip = "10.7.0.2"
     #[test]
     fn ipv6_mtu_never_drops_below_1280() {
         assert_eq!(effective_mtu(1400, 1200, true), 1280);
-        assert_eq!(effective_mtu(1400, 1200, false), 1152);
+        assert_eq!(effective_mtu(1400, 1200, false), 1184);
         assert_eq!(effective_mtu(1280, 1500, true), 1280);
         assert_eq!(effective_mtu(900, 1500, false), 900);
     }

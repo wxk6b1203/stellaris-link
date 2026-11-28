@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Large pings cross a 1500->1280 MTU step: the destination agent must
-# reassemble the fragments before ACL/delivery. Requires root/TUN.
+# Force both directions through 600-byte TUN MTUs so each agent must
+# reassemble the peer's fragments before ACL/delivery. Requires root/TUN.
 set -euo pipefail
 BIN="${BIN:-$(pwd)/target/release/stellaris-agent}"
 DIR="$(mktemp -d "${TMPDIR:-/tmp}/stellaris-frag.XXXXXX")"
@@ -61,7 +61,7 @@ advertise = ["10.202.0.2:46022"]
 [dataplane]
 enabled = true
 tun_name = "stellaris0"
-mtu = 1500
+mtu = 600
 [api]
 bind = "127.0.0.1:4796"
 TOML

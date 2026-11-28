@@ -467,15 +467,6 @@ impl IrohTransport {
             mtu: None,
             path_changes: 0,
         });
-        // Only the numerically smaller NodeId dials; the other side accepts.
-        // Both sides dialing creates duplicate links per role and breaks the
-        // failure/role bookkeeping, so single-sided configurations must rely
-        // on discovery or the smaller side being configured.
-        let local = NodeId::new(*self.endpoint.id().as_bytes());
-        if local >= node {
-            debug!(peer = %node.short(), "peer will dial us");
-            return true;
-        }
         let tx = self.inbound_tx.clone();
         let control_tx = self.control_tx.clone();
         let plan = if self.standby_endpoint.is_some() && self.relay_fallbacks.len() >= 2 {

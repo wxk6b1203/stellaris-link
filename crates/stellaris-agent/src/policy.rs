@@ -76,6 +76,14 @@ struct Bucket {
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+struct QosFragmentKey {
+    src: std::net::IpAddr,
+    dst: std::net::IpAddr,
+    protocol: u8,
+    id: u32,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 struct FragmentKey {
     src: std::net::IpAddr,
     dst: std::net::IpAddr,
@@ -86,14 +94,34 @@ struct FragmentKey {
 
 const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(30);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QosDirection {
+    Inbound,
+    Outbound,
+    Transit,
+}
+
+impl QosDirection {
+    fn index(self) -> usize {
+        match self {
+            Self::Inbound => 0,
+            Self::Outbound => 1,
+            Self::Transit => 2,
+        }
+    }
+}
+
 pub struct Policy {
     file: PolicyFile,
     acl_order: Vec<usize>,
     qos_order: Vec<usize>,
-    buckets: Vec<Mutex<Bucket>>,
-    byte_buckets: Vec<Mutex<Bucket>>,
+    buckets: Vec<[Mutex<Bucket>; 3]>,
+    byte_buckets: Vec<[Mutex<Bucket>; 3]>,
     acl_hits: Vec<AtomicU64>,
     fragment_cache: Mutex<HashMap<FragmentKey, (AclVerdict, Instant)>>,
+    /// QoS class of the first fragment, applied to later fragments that carry
+    /// no L4 ports.
+    qos_fragment_cache: Mutex<HashMap<QosFragmentKey, Option<usize>>>,
 }
 
 impl Policy {
@@ -116,33 +144,39 @@ impl Policy {
                 .cmp(&file.qos.classes[*a].priority)
                 .then_with(|| a.cmp(b))
         });
-        let buckets = file
+        let buckets: Vec<[Mutex<Bucket>; 3]> = file
             .qos
             .classes
             .iter()
             .map(|class| {
-                Mutex::new(Bucket {
-                    tokens: class
-                        .burst
-                        .unwrap_or_else(|| class.rate_pps.unwrap_or(1))
-                        .max(1) as f64,
-                    last: Instant::now(),
-                    started: false,
+                let tokens = class
+                    .burst
+                    .unwrap_or_else(|| class.rate_pps.unwrap_or(1))
+                    .max(1) as f64;
+                std::array::from_fn(|_| {
+                    Mutex::new(Bucket {
+                        tokens,
+                        last: Instant::now(),
+                        started: false,
+                    })
                 })
             })
             .collect();
-        let byte_buckets = file
+        let byte_buckets: Vec<[Mutex<Bucket>; 3]> = file
             .qos
             .classes
             .iter()
             .map(|class| {
-                Mutex::new(Bucket {
-                    tokens: class
-                        .burst_bytes
-                        .unwrap_or_else(|| class.rate_bps.unwrap_or(1))
-                        .max(1) as f64,
-                    last: Instant::now(),
-                    started: false,
+                let tokens = class
+                    .burst_bytes
+                    .unwrap_or_else(|| class.rate_bps.unwrap_or(1))
+                    .max(1) as f64;
+                std::array::from_fn(|_| {
+                    Mutex::new(Bucket {
+                        tokens,
+                        last: Instant::now(),
+                        started: false,
+                    })
                 })
             })
             .collect();
@@ -150,6 +184,7 @@ impl Policy {
             .map(|_| AtomicU64::new(0))
             .collect();
         let fragment_cache = Mutex::new(HashMap::new());
+        let qos_fragment_cache = Mutex::new(HashMap::new());
         Self {
             file,
             acl_order,
@@ -158,6 +193,7 @@ impl Policy {
             byte_buckets,
             acl_hits,
             fragment_cache,
+            qos_fragment_cache,
         }
     }
 
@@ -181,6 +217,16 @@ impl Policy {
 
     pub fn qos_classes(&self) -> usize {
         self.file.qos.classes.len()
+    }
+
+    /// Current per-class queue caps, read at enqueue time so a runtime policy
+    /// reload takes effect without restarting the egress worker.
+    pub fn class_queue_caps(&self, index: usize) -> Option<(Option<usize>, Option<usize>)> {
+        self.file
+            .qos
+            .classes
+            .get(index)
+            .map(|class| (class.queue_depth, class.queue_bytes))
     }
 
     pub fn check(
@@ -276,6 +322,39 @@ impl Policy {
         if !self.file.qos.enabled {
             return None;
         }
+        if let Some(fragment) = info.fragment {
+            let key = QosFragmentKey {
+                src: info.src,
+                dst: info.dst,
+                protocol: info.protocol,
+                id: fragment.id,
+            };
+            if fragment.offset > 0 {
+                return self
+                    .qos_fragment_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&key)
+                    .copied()
+                    .flatten();
+            }
+            let class = self.qos_class_uncached(info);
+            if fragment.more {
+                let mut cache = self
+                    .qos_fragment_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 4096 {
+                    cache.clear();
+                }
+                cache.insert(key, class);
+            }
+            return class;
+        }
+        self.qos_class_uncached(info)
+    }
+
+    fn qos_class_uncached(&self, info: &PacketInfo) -> Option<usize> {
         self.qos_order.iter().copied().find(|idx| {
             self.file.qos.classes[*idx].matches(
                 info.src,
@@ -293,14 +372,22 @@ impl Policy {
             .unwrap_or(0)
     }
 
-    pub fn apply_qos(&self, packet: &mut [u8], info: &PacketInfo) -> QosVerdict {
+    pub fn apply_qos(
+        &self,
+        packet: &mut [u8],
+        info: &PacketInfo,
+        direction: QosDirection,
+    ) -> QosVerdict {
         let Some(idx) = self.qos_class_index(info) else {
             return QosVerdict::Unmarked;
         };
         let class = &self.file.qos.classes[idx];
+        let direction = direction.index();
         if let Some(rate) = class.rate_pps {
             let burst = class.burst.unwrap_or(rate).max(1) as f64;
-            let mut bucket = self.buckets[idx].lock().unwrap_or_else(|e| e.into_inner());
+            let mut bucket = self.buckets[idx][direction]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             let elapsed = now.duration_since(bucket.last).as_secs_f64();
             bucket.tokens = (bucket.tokens + elapsed * rate as f64).min(burst);
@@ -317,7 +404,7 @@ impl Policy {
             // forever. Let the bucket grow to one packet; the refill rate
             // still limits how often an oversized packet can pass.
             let capacity = burst.max(bytes);
-            let mut bucket = self.byte_buckets[idx]
+            let mut bucket = self.byte_buckets[idx][direction]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if !bucket.started {
@@ -485,11 +572,14 @@ dst_port = 443
         let info = PacketInfo::parse(&https_packet()).unwrap();
         for _ in 0..2 {
             let mut packet = https_packet();
-            assert_eq!(policy.apply_qos(&mut packet, &info), QosVerdict::Marked(46));
+            assert_eq!(
+                policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
+                QosVerdict::Marked(46)
+            );
         }
         let mut packet = https_packet();
         assert_eq!(
-            policy.apply_qos(&mut packet, &info),
+            policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
             QosVerdict::RateLimited
         );
     }
@@ -511,10 +601,13 @@ dst_port = 443
         let policy = Policy::from_config(AclConfig::default(), cfg);
         let info = PacketInfo::parse(&https_packet()).unwrap();
         let mut packet = https_packet();
-        assert_eq!(policy.apply_qos(&mut packet, &info), QosVerdict::Marked(46));
+        assert_eq!(
+            policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
+            QosVerdict::Marked(46)
+        );
         let mut packet = https_packet();
         assert_eq!(
-            policy.apply_qos(&mut packet, &info),
+            policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
             QosVerdict::RateLimited
         );
     }
@@ -536,9 +629,48 @@ dst_port = 443
         let policy = Policy::from_config(AclConfig::default(), cfg);
         let info = PacketInfo::parse(&https_packet()).unwrap();
         let mut p1 = https_packet();
-        assert_eq!(policy.apply_qos(&mut p1, &info), QosVerdict::Marked(46));
+        assert_eq!(
+            policy.apply_qos(&mut p1, &info, QosDirection::Outbound),
+            QosVerdict::Marked(46)
+        );
         let mut p2 = https_packet();
-        assert_eq!(policy.apply_qos(&mut p2, &info), QosVerdict::RateLimited);
+        assert_eq!(
+            policy.apply_qos(&mut p2, &info, QosDirection::Outbound),
+            QosVerdict::RateLimited
+        );
+    }
+    #[test]
+    fn qos_buckets_are_separate_per_direction() {
+        let cfg: QosConfig = toml::from_str(
+            r#"
+    enabled = true
+    [[classes]]
+    name = "https"
+    dscp = 46
+    rate_pps = 1
+    burst = 1
+    dst_port = 443
+    "#,
+        )
+        .unwrap();
+        let policy = Policy::from_config(AclConfig::default(), cfg);
+        let info = PacketInfo::parse(&https_packet()).unwrap();
+        let mut packet = https_packet();
+        assert_eq!(
+            policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
+            QosVerdict::Marked(46)
+        );
+        let mut packet = https_packet();
+        assert_eq!(
+            policy.apply_qos(&mut packet, &info, QosDirection::Outbound),
+            QosVerdict::RateLimited
+        );
+        // An inbound packet shares the class but not the outbound bucket.
+        let mut packet = https_packet();
+        assert_eq!(
+            policy.apply_qos(&mut packet, &info, QosDirection::Inbound),
+            QosVerdict::Marked(46)
+        );
     }
 }
 
@@ -576,5 +708,41 @@ mod validation_tests {
             let error = policy.validate().unwrap_err();
             assert!(error.contains(field), "{field}: {error}");
         }
+    }
+    #[test]
+    fn qos_class_is_stable_across_fragments() {
+        let cfg: QosConfig = toml::from_str(
+            r#"
+enabled = true
+[[classes]]
+name = "https"
+dscp = 46
+dst_port = 443
+"#,
+        )
+        .unwrap();
+        let policy = Policy::from_config(AclConfig::default(), cfg);
+        let mut first = PacketInfo {
+            src: "10.0.0.1".parse().unwrap(),
+            dst: "10.0.0.2".parse().unwrap(),
+            ttl: 64,
+            protocol: 6,
+            src_port: Some(12345),
+            dst_port: Some(443),
+            fragment: Some(crate::wire::FragmentInfo {
+                id: 7,
+                offset: 0,
+                more: true,
+            }),
+        };
+        assert_eq!(policy.qos_class_index(&first), Some(0));
+        first.src_port = None;
+        first.dst_port = None;
+        first.fragment = Some(crate::wire::FragmentInfo {
+            id: 7,
+            offset: 8,
+            more: false,
+        });
+        assert_eq!(policy.qos_class_index(&first), Some(0));
     }
 }

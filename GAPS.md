@@ -1,6 +1,7 @@
 # 能力与测试审计（2026-11-23，2026-11-24 更新）
 
-> 关联：[AUDIT.md](AUDIT.md)（2026-11-24 静态审计，未实现/未验证/文档不一致的完整清单）、[README.md](README.md)、[PLAN.md](PLAN.md)、[PRIORITIES.md](PRIORITIES.md)、[OPENRAFT-HA.md](OPENRAFT-HA.md)、[TEST-RESULTS.md](TEST-RESULTS.md)
+> 关联：[AUDIT.md](AUDIT.md)（2026-11-24 静态审计）与 [AUDIT-P1-P2.md](AUDIT-P1-P2.md)
+> （最新 P1/P2 处置与测试矩阵）。、[README.md](README.md)、[PLAN.md](PLAN.md)、[PRIORITIES.md](PRIORITIES.md)、[OPENRAFT-HA.md](OPENRAFT-HA.md)、[TEST-RESULTS.md](TEST-RESULTS.md)
 
 本文只记录**已验证**、**未验证**和**代码未实现**的内容，避免把设计/演示当成生产结论。
 
@@ -34,7 +35,7 @@
 ```text
 cargo fmt --check                                          ✅
 cargo clippy --all-targets -- -D warnings                  ✅
-cargo test                                                 207 passed（2026-11-27，历史段落中的 152 为当时数据）
+cargo test                                                 236 passed（2026-11-29 更新；历史段落中的数字为当时数据）
 ```
 
 覆盖：

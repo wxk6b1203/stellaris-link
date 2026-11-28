@@ -333,20 +333,19 @@ async fn routes(
     Query(query): Query<RoutesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     authorize_read(&state, &headers)?;
+    let generation = state.routes.generation();
     let view = match query.view.as_deref().unwrap_or("rib") {
         "intent" => RouteView::Intent,
         "rib" => RouteView::Rib,
-        "fib" => RouteView::Fib,
+        "fib" => {
+            return Ok(Json(json!({
+                "generation": state.routes.generation(),
+                "view": "fib",
+                "routes": state.routes.fib_view(),
+            })));
+        }
         other => return Err(ApiError::bad_request(format!("unknown view: {other}"))),
     };
-    let generation = state.routes.generation();
-    if view == RouteView::Fib {
-        return Ok(Json(json!({
-            "generation": generation,
-            "view": "fib",
-            "routes": state.routes.fib_view(),
-        })));
-    }
     Ok(Json(json!({
         "generation": generation,
         "view": if view == RouteView::Intent { "intent" } else { "rib" },
@@ -529,7 +528,7 @@ async fn drain(
         .map_err(|e| ApiError::bad_request(format!("invalid node: {e}")))?;
     let result = state
         .routes
-        .drain(node, req.grace_secs, req.dry_run)
+        .drain_deferred(node, req.grace_secs, req.dry_run)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
         state.save_routes();

@@ -37,6 +37,14 @@
 > 直接 release/force delete pool；inbound peer 入 registry；ACL reject quote 重组后的
 > 完整报文。
 >
+> **2026-11-29 MTU/QoS 批次**：`effective_mtu`/`path_mtu` 统一为
+> `max_datagram - mesh_header`，初始 TUN 取保守 1200 后再按真实路径上调；
+> ICMP PTB 按 IPv4 options/IPv6 扩展头定位且只抑制 ICMP error（Echo 可收 PTB），
+> 重组后的完整报文不再被“路径 MTU 不够”误丢；新增 bytes/route_miss/ttl/
+> datagram_too_large/mtu_ptb/mtu_changes/per-class 指标；QoS 按 Inbound/Outbound/
+> Transit 独立 bucket，非首片复用首片 class，运行期 policy caps 生效；Drain 支持
+> grace；`/v1/routes?view=fib` 删除空 variant；补充静态 overlay 校验与文档状态。
+>
 > **2026-11-25 入网收敛为单一凭据**：删除 PSK、join token、`admission` 的 legacy/allowlist；controller 签发带 `revision` 和过期时间的 `MembershipCredential`，peer 在 iroh 握手时用 `control.controller_keys` 验签；撤销 ≤10s 内断连并丢弃 grant/LSA；新增 `POST /v1/enroll` 与 `POST /v1/members/{node}/grants`。
 > 设计基线：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[PLAN.md](PLAN.md)。
 
