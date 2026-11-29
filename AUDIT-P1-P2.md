@@ -196,7 +196,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| `cargo test --workspace` | 240 passed / 0 failed / 2 ignored（Linux 构建机） |
+| `cargo test --workspace` | 239 local / 240 Linux passed / 0 failed / 2 ignored（本批 e2e 另计） |
 | 3 机 controller HA + mTLS + failover | **通过**（leader 1→2，snapshot/failover 正常；test-real-3host-ha.sh） |
 | 3 机 IPv4 TUN overlay | **通过**（3/3、1000B/2000B 各 3/3，0% loss） |
 | 3 机 IPv6 TUN overlay | **通过**（1200B 3/3，0% loss） |
@@ -232,7 +232,8 @@
 | P2-06/36/47 | **通过**：撤销清理单测路径、inbound registry、ACL reject 完整重组包 |
 | 10.0.10.42 额外验证 | **通过**：Ubuntu 22.04/glibc 2.35 本机构建后，netns UDP discovery + application reassembly |
 | MTU/PTB 批次 | **通过**：IPv6/1280 underlay TCP 1MiB；3host overlay 2000B 分片 ping 0% loss；reassembly 双向 |
-| QoS/指标批次 | **通过**：QoS 单测（方向 bucket、分片 class、超大 burst）+ status 新 counters；policy 运行期 caps |
+| QoS/指标批次 | **通过**：`test-netns-qos-runtime.sh`：1pps 限速→1 包、runtime PUT 后 5/5、方向 bucket 独立、`qos_class_limited` 计数；单测覆盖分片 class/超大 burst |
+| Drain grace e2e | **通过**：`test-controller-drain-grace.sh` grace=2s 时路由保留 2s 后删除 |
 | P2-03/66/68/69 | **通过**：overlay 校验单测、Fib API 回归、drain grace 单测、文档更新 |
 | 3 机静态 mesh + 单边 rogue | **通过**（6 方向 connected/ping；较大 NodeId 侧 5s 后补拨号，rogue 被 allowlist 拒绝） |
 | 撤销后旧凭据/新成员 | **单测通过**（revoked tombstone 对未见节点设 floor+close；reinstate 后恢复） |

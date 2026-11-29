@@ -965,6 +965,7 @@ fn route_outbound_priority(
     ) == QosVerdict::RateLimited
     {
         crate::stats::Stats::inc(&state.stats.qos_rate_limited);
+        state.stats.qos_limited(class);
         return None;
     }
     Some((next.node, Bytes::from(frame), priority, class))
