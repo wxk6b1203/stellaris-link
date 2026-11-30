@@ -769,11 +769,15 @@ impl IrohTransport {
         if links.is_empty() {
             bail!("peer {} not connected", node.short());
         }
+        let mut largest = None;
         for conn in links {
             if let Some(max) = conn.max_datagram_size()
                 && packet.len() > max
             {
-                bail!("datagram too large: {} > {}", packet.len(), max);
+                // A standby link may have a larger path MTU; keep looking
+                // instead of failing on the first too-small link.
+                largest = Some(largest.map_or(max, |old: usize| old.max(max)));
+                continue;
             }
             if conn.send_datagram(packet.clone()).is_ok() {
                 if self.set_active(node, conn.stable_id()) {
@@ -783,6 +787,13 @@ impl IrohTransport {
                 }
                 return Ok(());
             }
+        }
+        if let Some(max) = largest {
+            bail!(
+                "datagram too large for all links: {} > {}",
+                packet.len(),
+                max
+            );
         }
         bail!("all links to peer {} failed", node.short())
     }

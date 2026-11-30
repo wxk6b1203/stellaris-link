@@ -84,7 +84,7 @@
 | P2-14 | `Ack` 可回退；DenyAdmission 对已有成员无效且 generation 不变 | R-1 | **已修**：ACK 只接受更大的 `(epoch,generation)`；Deny 也移除已批准成员、释放租约、bump revision/generation |
 | P2-15 | 非 Raft LSA TTL 忽略配置、legacy members 自授权前缀、无 leader fence | R-2 | 弃用 |
 | P2-16 | release/reserve/delete_pool 破坏 member↔lease 不变量 | R-3 | **已修**：member 的 lease 不能直接 release；reserve 会同步 member overlay/revision；delete_pool 即使 force 也拒绝仍有 member lease 的 pool |
-| P2-17 | `AllocStrategy` 是死配置；IPv6 探测可能 4096 次失败 | R-4/D-24 | 开放 |
+| P2-17 | `AllocStrategy` 是死配置；IPv6 探测可能 4096 次失败 | R-4/D-24 | **已修（策略）**：`find_free` 读取 LowestFree/HashProbe；IPv6 两种策略均最多 4096 个候选（大池仍可能穷举失败，属于容量边界） |
 | P2-18 | snapshot transfer 只按 total+checksum 去重、先删后验、512MB 预分配、阻塞 IO | R-5 | **已修（关键）**：不再按 total 预分配；去重同时比较 vote/meta；先校验 size/checksum 再删除 transfer；chunk 持久化仍是同步 IO（P3） |
 | P2-19 | `install_snapshot` 先改内存后写盘，失败不回滚 | R-6 | **已修**：先原子写 state 文件，成功后才替换内存；WAL 截断失败只告警，重启按 last_applied 跳过旧条目 |
 | P2-20 | 动态 membership 吞 add_learner 错误、无 CAS、无 leader hint | R-7 | **已修**：新增 `expected_voters` CAS；新 learner 失败直接返回；follower ForwardToLeader 返回 503 + `x-stellaris-raft-leader` |
@@ -103,7 +103,7 @@
 | P2-28 | 全量 LSA snapshot 先写后 spawn reader，可能流控死锁 | T-3 | **已修**：先启动 reader，再逐帧写 snapshot |
 | P2-29 | link-state reader 出错静默，坏帧后单向失联 | T-4 | **已修**：read/accept/pong 错误记录并 close_link/on_down |
 | P2-30 | 双 relay 快速清理依赖 `routing.link_state=true` | T-5 | **部分**：新增 1s relay TCP 健康探测、健康候选轮换和 dual relay 首选钉扎；快速清理仍走现有 close/reconnect |
-| P2-31 | send 不尝试更大 MTU 的 standby link | T-6 | 开放 |
+| P2-31 | send 不尝试更大 MTU 的 standby link | T-6 | **已修**：active link datagram 太小则继续尝试 standby；全部太小才报错 |
 | P2-32 | accept loop 串行握手/认证，可被慢连接 HOL 阻塞 | T-9 | **已修**：每个 inbound 握手/认证独立 task，accept loop 不再等待 |
 | P2-33 | blocked 检查 TOCTOU（认证后/insert 前不复检） | T-10 | **已修**：insert_conn 在连接锁内复检 blocked；close_peer 改为先清 link、再置 tombstone、再清一次，避免锁序死锁 |
 | P2-34 | `install_grant` 无 revision 单调，双 link 并发旧凭据可覆盖 | T-11 | **已修**：只接受更高 revision；同 revision 保留已安装 grant；旧 revision 忽略 |
@@ -134,17 +134,17 @@
 | P2-54 | 逐前缀 fork `ip route`，30s 全量重算 | D-15 | 开放 |
 | P2-55 | 替换外部路由后不恢复原路由 | D-16 | **已修**：替换前捕获 `ip route show` 原始行并写 journal，正常移除/下次启动恢复 |
 | P2-56 | 路由 owner 用字符串子串匹配 | D-17 | **已修**：`dev`/`proto` 按 whitespace token 精确匹配；单测覆盖 `stellaris0x`/`proto 2400` |
-| P2-57 | peer 掉线不撤路由（FIB 已过滤，路由仍保留） | D-18 | 部分（P1-20） |
+| P2-57 | peer 掉线不撤路由（FIB 已过滤，路由仍保留） | D-18 | **已修（视图）**：RIB 默认隐藏已知 disconnected next-hop；`include_disconnected=true` 可排查；FIB 仍过滤 |
 | P2-58 | 运行期 policy 更新后 per-class caps 仍用启动快照 | D-19 | **已修**：egress worker 每次入队读取当前 Policy 的 class caps |
 | P2-59 | QoS 分类依赖端口，非首片 DSCP 不一致 | D-20 | **已修**：首片 class 写入 fragment cache，后续无端口分片复用同一 class |
 | P2-60 | 出入/中转共用一个 token bucket | D-21 | **已修**：QosDirection::{Inbound,Outbound,Transit} 各自独立 bucket |
 | P2-61 | 计数器缺字节/route_miss/ttl/datagram_too_large/per-class | D-22 | **已修**：新增 bytes/route_miss/ttl/datagram_too_large/mtu_ptb/mtu_changes/current/qos_class_limited |
 | P2-62 | `burst_bytes < 包长` 时该类永久 100% 丢包 | D-23 | **已修**：容量取 `max(burst, packet)`，首次填满；`qos_byte_shaper_allows_a_packet_larger_than_burst` |
-| P2-63 | `AllocStrategy` 死配置；IPv4 线性扫描 O(n²) | D-24/D-26 | 开放 |
+| P2-63 | `AllocStrategy` 死配置；IPv4 线性扫描 O(n²) | D-24/D-26 | **策略已修**：IPv4 LowestFree/HashProbe 生效；性能仍是线性扫描，等 1k+ 规模再优化 |
 | P2-64 | `UpdatePool` 可把 CIDR 改到不含现有租约 | D-25 | **已修**：状态机拒绝 CIDR/range/exclude 排除现有 lease 的更新；`update_pool_rejects_stranding_existing_leases` |
-| P2-65 | `PathHint`/`set_path_hint` no-op | D-27 | 开放 |
+| P2-65 | `PathHint`/`set_path_hint` no-op | D-27 | **已修**：`RouteEngine::set_policies` 明确拒绝 `SetPathHint`，不再静默接受 |
 | P2-66 | `routes(RouteView::Fib)` 恒空 | D-28 | **已修**：移除空 Fib variant，`/v1/routes?view=fib` 直接走 `fib_view()` |
-| P2-67 | 每次路由变更全量克隆 intents + 重建 FIB | D-29 | 开放 |
+| P2-67 | 每次路由变更全量克隆 intents + 重建 FIB | D-29 | **指标已加**：`route_intents`/`route_rebuilds`/`route_last_rebuild_seconds` 与 status 字段；增量重建待 benchmark 后再做 |
 | P2-68 | `Drain` 忽略 grace_secs | D-30 | **已修**：grace>0 先保留 route 到 expiry，后台到期移除；grace=0 立即删除 |
 | P2-69 | ARCHITECTURE/GAPS 与实际实现/测试相反 | D-31/D-32 | **已修**：ARCHITECTURE 标注设计 vs 实现入口；GAPS 测试数字/关联文档更新 |
 
@@ -196,7 +196,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| `cargo test --workspace` | 243 local passed / 0 failed / 2 ignored（Linux release 专项另计；debug 全量因 10.42 磁盘满未完成） |
+| `cargo test --workspace` | 248 local passed / 0 failed / 2 ignored；10.42 release controller 23、routing 14、transport 7 通过 |
 | 3 机 controller HA + mTLS + failover | **通过**（leader 1→2，snapshot/failover 正常；test-real-3host-ha.sh） |
 | 3 机 IPv4 TUN overlay | **通过**（3/3、1000B/2000B 各 3/3，0% loss） |
 | 3 机 IPv6 TUN overlay | **通过**（1200B 3/3，0% loss） |
@@ -232,6 +232,9 @@
 | P2-06/36/47 | **通过**：撤销清理单测路径、inbound registry、ACL reject 完整重组包 |
 | P2-85 routes/policy 原子持久化 | **已修**：`write_atomic`（临时文件+fsync+rename）；routes/policy 不再可能留下截断 JSON |
 | P2-86 relay Phase 1 | **已修（基础）**：1s TCP 健康探测（3 次失败 down）、健康候选轮换、dual relay 首选钉扎、`/v1/status.relays` + relay metrics；真 multipath 仍未做 |
+| P2-87 路由持久化错误 | **通过**：10.42 只读 state_dir 下 `POST /v1/routes` 返回 500 `PERSISTENCE`，`route_persist_failures_total=1` |
+| P2-88 AllocStrategy | **通过**：10.42 release controller_model 23 tests（含 IPv4 LowestFree/HashProbe、IPv6 LowestFree） |
+| P2-57/65/67 | **通过**：API RIB disconnected 过滤测试、PathHint 拒绝单测、route rebuild metrics 单测 |
 | OS 路由接管 | **通过**：`test-linux-route-takeover.sh`（10.42）foreign route 捕获/journal、kill -9 后恢复原 gateway、orphan proto-240 清理 |
 | Relay Phase 1 | **通过**：10.42 release `transport::tests`（dual relay failover、relay probe、候选健康）；本机 1pps 假 relay 标 down 后 `/v1/status.relays=false`、metrics 增长 |
 | 原子持久化 | **通过（单测）**：routes/policy 临时文件 + fsync + rename，无 `.tmp` 残留 |

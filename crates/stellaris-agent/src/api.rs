@@ -226,6 +226,9 @@ async fn status(
         },
         "routes": {
             "fib": state.routes.fib_view().len(),
+            "intents": state.routes.intent_count(),
+            "rebuilds": state.routes.rebuild_metrics().0,
+            "last_rebuild_micros": state.routes.rebuild_metrics().1,
         },
         "dataplane": {
             "enabled": state.config.dataplane.enabled,
@@ -303,10 +306,17 @@ stellaris_reassembly_entries {}\n",
         )
     };
     let body = format!(
-        "{body}# TYPE stellaris_relay_total gauge\nstellaris_relay_total {relay_total}\n# TYPE stellaris_relay_down gauge\nstellaris_relay_down {relay_down}\n# TYPE stellaris_relay_probe_failures_total counter\nstellaris_relay_probe_failures_total {}\n# TYPE stellaris_relay_down_events_total counter\nstellaris_relay_down_events_total {}\n# TYPE stellaris_relay_connect_failures_total counter\nstellaris_relay_connect_failures_total {}\n",
+        "{body}# TYPE stellaris_relay_total gauge\nstellaris_relay_total {relay_total}\n# TYPE stellaris_relay_down gauge\nstellaris_relay_down {relay_down}\n# TYPE stellaris_relay_probe_failures_total counter\nstellaris_relay_probe_failures_total {}\n# TYPE stellaris_relay_down_events_total counter\nstellaris_relay_down_events_total {}\n# TYPE stellaris_relay_connect_failures_total counter\nstellaris_relay_connect_failures_total {}\n# TYPE stellaris_route_persist_failures_total counter\nstellaris_route_persist_failures_total {}\n",
         load(&stats.relay_probe_failures),
         load(&stats.relay_down_events),
         load(&stats.relay_connect_failures),
+        load(&stats.route_persist_failures),
+    );
+    let (route_rebuilds, route_last_rebuild_micros) = state.routes.rebuild_metrics();
+    let body = format!(
+        "{body}# TYPE stellaris_route_intents gauge\nstellaris_route_intents {}\n# TYPE stellaris_route_rebuilds_total counter\nstellaris_route_rebuilds_total {route_rebuilds}\n# TYPE stellaris_route_last_rebuild_seconds gauge\nstellaris_route_last_rebuild_seconds {}\n",
+        state.routes.intent_count(),
+        route_last_rebuild_micros as f64 / 1_000_000.0,
     );
     let revision = state
         .credential()
@@ -343,6 +353,10 @@ async fn peers(
 struct RoutesQuery {
     #[serde(default)]
     view: Option<String>,
+    /// RIB output hides routes whose known next hop is disconnected by
+    /// default; pass true for troubleshooting.
+    #[serde(default)]
+    include_disconnected: bool,
 }
 
 async fn routes(
@@ -364,10 +378,24 @@ async fn routes(
         }
         other => return Err(ApiError::bad_request(format!("unknown view: {other}"))),
     };
+    let mut routes = state.routes.routes(view);
+    let mut disconnected = 0usize;
+    if view == RouteView::Rib && !query.include_disconnected {
+        routes.retain(|route| {
+            let visible = route.next_hop == state.node_id
+                || state
+                    .peers
+                    .get(&route.next_hop)
+                    .is_none_or(|peer| peer.connected);
+            disconnected += usize::from(!visible);
+            visible
+        });
+    }
     Ok(Json(json!({
         "generation": generation,
         "view": if view == RouteView::Intent { "intent" } else { "rib" },
-        "routes": state.routes.routes(view),
+        "disconnected_hidden": disconnected,
+        "routes": routes,
     })))
 }
 
@@ -423,6 +451,16 @@ struct ApplyRequest {
     reason: String,
 }
 
+fn persist_routes(state: &AgentState) -> Result<(), ApiError> {
+    state.save_routes().map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "PERSISTENCE",
+            format!("route change applied but not persisted: {e}"),
+        )
+    })
+}
+
 async fn apply(
     State(state): State<AgentState>,
     headers: HeaderMap,
@@ -439,7 +477,7 @@ async fn apply(
         .apply(req.change, req.scope, req.reason, "api".into(), req.dry_run)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
-        state.save_routes();
+        persist_routes(&state)?;
     }
     Ok(Json(result))
 }
@@ -457,7 +495,7 @@ async fn delete_route(
         .routes
         .delete(id, false)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    state.save_routes();
+    persist_routes(&state)?;
     Ok(Json(result))
 }
 
@@ -489,7 +527,7 @@ async fn pin(
         .pin(prefix, next_hop, req.ttl_secs, req.dry_run)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
-        state.save_routes();
+        persist_routes(&state)?;
     }
     Ok(Json(result))
 }
@@ -516,7 +554,7 @@ async fn unpin(
         .unpin(prefix, req.dry_run)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
-        state.save_routes();
+        persist_routes(&state)?;
     }
     Ok(Json(result))
 }
@@ -549,7 +587,7 @@ async fn drain(
         .drain_deferred(node, req.grace_secs, req.dry_run)
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
-        state.save_routes();
+        persist_routes(&state)?;
     }
     Ok(Json(result))
 }
@@ -585,7 +623,7 @@ async fn reset(
         )
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     if !req.dry_run {
-        state.save_routes();
+        persist_routes(&state)?;
     }
     Ok(Json(result))
 }
@@ -761,6 +799,90 @@ previous_tokens = ["old"]
             .await
             .unwrap();
         assert_eq!(admin_write.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn rib_view_hides_disconnected_next_hops_by_default() {
+        let dir = std::env::temp_dir().join(format!("stellaris-api-rib-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let peer = "0202020202020202020202020202020202020202020202020202020202020202";
+        let toml = format!(
+            r#"
+[node]
+name = "a"
+state_dir = "{}"
+overlay_ip = "10.7.0.1"
+[network]
+name = "demo"
+cidr = "10.7.0.0/16"
+[api]
+bind = "127.0.0.1:0"
+[[peers]]
+name = "b"
+endpoint_id = "{peer}"
+overlay_ip = "10.7.0.2"
+"#,
+            dir.display()
+        );
+        let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
+        let node: NodeId = peer.parse().unwrap();
+        state
+            .routes
+            .add_static(
+                "192.168.91.0/24".parse().unwrap(),
+                node,
+                None,
+                Some(10),
+                None,
+                false,
+                None,
+                "test",
+            )
+            .unwrap();
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/routes?view=rib")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["disconnected_hidden"].as_u64().unwrap() >= 1,
+            "{value}"
+        );
+        assert!(
+            !value["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route["prefix"] == "192.168.91.0/24"),
+            "{value}"
+        );
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/routes?view=rib&include_disconnected=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            value["routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|route| route["prefix"] == "192.168.91.0/24"),
+            "{value}"
+        );
     }
 
     #[tokio::test]

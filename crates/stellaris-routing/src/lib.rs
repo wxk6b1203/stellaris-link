@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use ipnet::IpNet;
@@ -124,6 +125,8 @@ pub struct RouteEngine {
     ecmp_max: usize,
     max_routes: usize,
     generation: AtomicU64,
+    rebuilds: AtomicU64,
+    last_rebuild_micros: AtomicU64,
     inner: RwLock<Inner>,
     fib: ArcSwap<Fib>,
     changed: watch::Sender<u64>,
@@ -139,6 +142,8 @@ impl RouteEngine {
             ecmp_max: ecmp_max.max(1),
             max_routes: max_routes.max(1),
             generation: AtomicU64::new(generation),
+            rebuilds: AtomicU64::new(0),
+            last_rebuild_micros: AtomicU64::new(0),
             inner: RwLock::new(Inner {
                 intents: Vec::new(),
                 routes: Vec::new(),
@@ -155,6 +160,16 @@ impl RouteEngine {
     }
 
     pub fn set_policies(&self, policies: Vec<RoutePolicy>) -> Result<u64, RoutingError> {
+        if let Some(policy) = policies
+            .iter()
+            .find(|policy| matches!(policy.action, Action::SetPathHint { .. }))
+        {
+            return Err(RoutingError::Invalid(format!(
+                "routing policy {} uses set_path_hint, which is not implemented",
+                policy.id
+            )));
+        }
+        let started = Instant::now();
         let now = time::OffsetDateTime::now_utc();
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.policies = policies;
@@ -163,11 +178,35 @@ impl RouteEngine {
         self.generation.store(generation, Ordering::Relaxed);
         self.fib.store(fib);
         let _ = self.changed.send(generation);
+        self.record_rebuild(started);
         Ok(generation)
     }
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
+    }
+
+    pub fn rebuild_metrics(&self) -> (u64, u64) {
+        (
+            self.rebuilds.load(Ordering::Relaxed),
+            self.last_rebuild_micros.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn intent_count(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .intents
+            .len()
+    }
+
+    fn record_rebuild(&self, started: Instant) {
+        self.rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.last_rebuild_micros.store(
+            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     pub fn fib(&self) -> Arc<Fib> {
@@ -245,6 +284,7 @@ impl RouteEngine {
         actor: String,
         dry_run: bool,
     ) -> Result<ApplyResult, RoutingError> {
+        let started = Instant::now();
         let now = time::OffsetDateTime::now_utc();
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let before: BTreeSet<IpNet> = guard.routes.iter().map(|r| r.prefix).collect();
@@ -282,6 +322,7 @@ impl RouteEngine {
             let _ = self.changed.send(generation);
         }
 
+        self.record_rebuild(started);
         Ok(ApplyResult {
             generation: if dry_run {
                 self.generation()
@@ -546,6 +587,7 @@ impl RouteEngine {
     }
 
     pub fn import(&self, mut intents: Vec<IntentRecord>) -> Result<u64, RoutingError> {
+        let started = Instant::now();
         let now = time::OffsetDateTime::now_utc();
         intents.retain(|i| {
             !matches!(
@@ -563,6 +605,7 @@ impl RouteEngine {
         self.generation.store(generation, Ordering::Relaxed);
         self.fib.store(fib);
         let _ = self.changed.send(generation);
+        self.record_rebuild(started);
         Ok(generation)
     }
 
@@ -884,6 +927,26 @@ mod tests {
     }
 
     #[test]
+    fn rebuild_metrics_track_apply() {
+        let e = engine();
+        e.add_static(
+            "10.0.0.0/16".parse().unwrap(),
+            peer(2),
+            None,
+            Some(10),
+            None,
+            false,
+            None,
+            "test",
+        )
+        .unwrap();
+        let (rebuilds, last_micros) = e.rebuild_metrics();
+        assert!(rebuilds >= 1, "rebuilds={rebuilds}");
+        assert!(last_micros > 0, "last_micros={last_micros}");
+        assert_eq!(e.intent_count(), 1);
+    }
+
+    #[test]
     fn dry_run_does_not_commit() {
         let e = engine();
         let _ = e
@@ -1135,5 +1198,22 @@ mod tests {
             peer(2)
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn set_path_hint_policy_is_rejected() {
+        let e = engine();
+        let policy = RoutePolicy {
+            id: "hint".into(),
+            priority: 1,
+            match_: Match::default(),
+            action: Action::SetPathHint {
+                value: PathHint::Direct,
+            },
+        };
+        let error = e.set_policies(vec![policy]).unwrap_err();
+        assert!(
+            error.to_string().contains("set_path_hint"),
+            "unexpected error: {error}"
+        );
     }
 }

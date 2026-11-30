@@ -55,6 +55,13 @@
 > IPAM 分配顺序、static rogue、iroh-raft PID、WAN loss 注入和 dual-NIC 断言。
 > 仍需注意：真 multipath、relay 亚秒级切换、PMTUD blackhole 脚本依赖已有远程拓扑。
 >
+> **2026-11-30 运维正确性小批次**：路由持久化失败现在返回 500
+> `PERSISTENCE` 并计入 `route_persist_failures_total`；`AllocStrategy` 的
+> LowestFree/HashProbe 真正生效（IPv6 仍限制 4096 候选）；`set_path_hint`
+> policy 明确拒绝；RIB 默认隐藏已断连 next-hop（`include_disconnected=true`
+> 可查看）；新增 route intents/rebuild 指标；send 在 active link 太小 continue，
+> 尝试更大 MTU 的 standby link。
+>
 > **2026-11-25 入网收敛为单一凭据**：删除 PSK、join token、`admission` 的 legacy/allowlist；controller 签发带 `revision` 和过期时间的 `MembershipCredential`，peer 在 iroh 握手时用 `control.controller_keys` 验签；撤销 ≤10s 内断连并丢弃 grant/LSA；新增 `POST /v1/enroll` 与 `POST /v1/members/{node}/grants`。
 > 设计基线：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[PLAN.md](PLAN.md)。
 

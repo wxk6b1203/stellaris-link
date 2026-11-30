@@ -580,10 +580,13 @@ impl AgentState {
         PathBuf::from(&self.config.node.state_dir).join("policy.json")
     }
 
-    pub fn save_routes(&self) {
-        if let Err(e) = self.routes.save(self.routes_path()) {
-            tracing::warn!(error = %e, "failed to persist routes");
-        }
+    pub fn save_routes(&self) -> anyhow::Result<()> {
+        self.routes
+            .save(self.routes_path())
+            .map_err(|e| anyhow::anyhow!("persist {}: {e}", self.routes_path().display()))
+            .inspect_err(|_| {
+                stats::Stats::inc(&self.stats.route_persist_failures);
+            })
     }
 }
 

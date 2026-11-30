@@ -35,7 +35,7 @@ for _ in $(seq 1 50); do
   sleep 0.2
 done
 COUNT() {
-  curl -fsS http://127.0.0.1:4799/v1/routes?view=rib \
+  curl -fsS "http://127.0.0.1:4799/v1/routes?view=rib&include_disconnected=true" \
     | python3 -c 'import json,sys;print(sum(1 for r in json.load(sys.stdin)["routes"] if r["prefix"]=="10.9.0.0/16"))'
 }
 [[ "$(COUNT)" -eq 1 ]] || { echo "FAIL: seeded route missing" >&2; exit 1; }

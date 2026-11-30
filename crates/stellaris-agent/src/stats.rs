@@ -23,6 +23,7 @@ pub struct Stats {
     pub relay_probe_failures: AtomicU64,
     pub relay_down_events: AtomicU64,
     pub relay_connect_failures: AtomicU64,
+    pub route_persist_failures: AtomicU64,
     /// Per-QoS-class rate-limit drops (class index in the policy file).
     pub qos_class_limited: [AtomicU64; 64],
 }
@@ -50,6 +51,7 @@ impl Default for Stats {
             relay_probe_failures: AtomicU64::new(0),
             relay_down_events: AtomicU64::new(0),
             relay_connect_failures: AtomicU64::new(0),
+            route_persist_failures: AtomicU64::new(0),
             qos_class_limited: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -99,6 +101,7 @@ impl Stats {
             "relay_probe_failures": self.relay_probe_failures.load(Ordering::Relaxed),
             "relay_down_events": self.relay_down_events.load(Ordering::Relaxed),
             "relay_connect_failures": self.relay_connect_failures.load(Ordering::Relaxed),
+            "route_persist_failures": self.route_persist_failures.load(Ordering::Relaxed),
             "qos_class_limited": per_class,
         })
     }

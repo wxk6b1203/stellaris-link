@@ -924,9 +924,17 @@ impl ControllerModel {
                 if start > end {
                     return None;
                 }
-                // Validation keeps IPv4 pools at /16 or smaller.
-                for value in start..=end {
-                    let ip = IpAddr::V4(Ipv4Addr::from(value));
+                let span = (u64::from(end) - u64::from(start)) as u128;
+                let limit = span;
+                let offset = match pool.strategy {
+                    stellaris_types::AllocStrategy::LowestFree => 0,
+                    stellaris_types::AllocStrategy::HashProbe => {
+                        self.deterministic_offset(pool, node, span)
+                    }
+                };
+                for step in 0..=limit {
+                    let value = u128::from(start) + (offset + step) % (span + 1);
+                    let ip = IpAddr::V4(Ipv4Addr::from(value as u32));
                     if free(ip) {
                         return Some(ip);
                     }
@@ -947,42 +955,44 @@ impl ControllerModel {
                             return free(ip).then_some(ip);
                         }
                         let mask = u128::MAX >> (128 - host_bits);
-                        let mut hasher = Sha256::new();
-                        hasher.update(self.network.to_string().as_bytes());
-                        hasher.update(pool.id.as_bytes());
-                        hasher.update(node.as_bytes());
-                        let digest = hasher.finalize();
-                        let mut seed = [0u8; 16];
-                        seed.copy_from_slice(&digest[..16]);
-                        (base | (u128::from_be_bytes(seed) & mask), base | mask)
+                        (base, base | mask)
                     }
                 };
                 if start > end {
                     return None;
                 }
                 let span = end - start;
-                if span > 4096 {
-                    for offset in 0..4096u128 {
-                        let value = start.wrapping_add(offset);
-                        if value > end {
-                            break;
-                        }
-                        let ip = IpAddr::V6(Ipv6Addr::from(value));
-                        if free(ip) {
-                            return Some(ip);
-                        }
+                let modulus = span.saturating_add(1);
+                // A /64 cannot be scanned. Both strategies probe at most 4096
+                // deterministic candidates; small pools are scanned fully.
+                let limit = span.min(4095);
+                let offset = match pool.strategy {
+                    stellaris_types::AllocStrategy::LowestFree => 0,
+                    stellaris_types::AllocStrategy::HashProbe => {
+                        self.deterministic_offset(pool, node, span)
                     }
-                } else {
-                    for value in start..=end {
-                        let ip = IpAddr::V6(Ipv6Addr::from(value));
-                        if free(ip) {
-                            return Some(ip);
-                        }
+                };
+                for step in 0..=limit {
+                    let value = start + offset.saturating_add(step) % modulus;
+                    let ip = IpAddr::V6(Ipv6Addr::from(value));
+                    if free(ip) {
+                        return Some(ip);
                     }
                 }
                 None
             }
         }
+    }
+
+    fn deterministic_offset(&self, pool: &AddressPool, node: NodeId, span: u128) -> u128 {
+        let mut hasher = Sha256::new();
+        hasher.update(self.network.to_string().as_bytes());
+        hasher.update(pool.id.as_bytes());
+        hasher.update(node.as_bytes());
+        let digest = hasher.finalize();
+        let mut seed = [0u8; 16];
+        seed.copy_from_slice(&digest[..16]);
+        u128::from_be_bytes(seed) % span.saturating_add(1)
     }
 
     fn bump_revision(&mut self, node: NodeId) {
@@ -1788,5 +1798,41 @@ mod tests {
             Some("10.14.0.9".parse().unwrap())
         );
         assert!(model.member_revisions[&node] > before);
+    }
+    #[test]
+    fn alloc_strategy_is_honored_for_ipv4() {
+        let network = NetworkId::new();
+        let node = NodeId::new([3u8; 32]);
+        let mut lowest = ControllerModel::new(network, 1);
+        let mut pool = test_pool("p", "10.11.0.0/24", 60, 30);
+        pool.strategy = stellaris_types::AllocStrategy::LowestFree;
+        lowest.apply(ControllerCommand::CreatePool { pool: pool.clone() });
+        assert_eq!(
+            approve_auto(&mut lowest, node, 100),
+            Some("10.11.0.1".parse().unwrap())
+        );
+
+        let mut hashed = ControllerModel::new(network, 1);
+        pool.strategy = stellaris_types::AllocStrategy::HashProbe;
+        hashed.apply(ControllerCommand::CreatePool { pool: pool.clone() });
+        let offset = hashed.deterministic_offset(&pool, node, 253);
+        let expected = IpAddr::V4(Ipv4Addr::from(
+            u32::from(Ipv4Addr::new(10, 11, 0, 1)) + offset as u32,
+        ));
+        assert_eq!(approve_auto(&mut hashed, node, 100), Some(expected));
+        assert_ne!(expected, "10.11.0.1".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn lowest_free_ipv6_starts_at_network_address() {
+        let mut model = ControllerModel::new(NetworkId::new(), 1);
+        let mut pool = test_pool("v6", "fd00:9::/120", 60, 30);
+        pool.strategy = stellaris_types::AllocStrategy::LowestFree;
+        model.apply(ControllerCommand::CreatePool { pool });
+        let node = NodeId::new([4u8; 32]);
+        assert_eq!(
+            approve_auto(&mut model, node, 100),
+            Some("fd00:9::".parse().unwrap())
+        );
     }
 }
