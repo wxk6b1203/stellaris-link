@@ -64,19 +64,28 @@ TOML
   ssh -o BatchMode=yes "${hosts[$i]}" "cd $DIR; nohup $BIN --config node$((i+1)).toml > node$((i+1)).log 2>&1 & echo \$! > node$((i+1)).pid"
 done
 sleep 8
+assert_ping4() {
+  local host=$1; shift
+  local out
+  out=$(ssh -o BatchMode=yes "$host" "ping -4 -c 3 -W 2 $* 2>&1" || true)
+  grep -q ' 0% packet loss' <<<"$out" || { echo "FAIL: ping -4 $host $*" >&2; echo "$out" >&2; exit 1; }
+  echo "$out" | tail -2
+}
 for i in 0 1 2; do
   echo "== host$((i+1)) peers =="
-  ssh -o BatchMode=yes "${hosts[$i]}" "curl -fsS 'http://127.0.0.1:$((48001+i))/v1/peers'" | python3 -c 'import json,sys; d=json.load(sys.stdin); print([(p["name"],p["connected"],p.get("path"),p.get("mtu")) for p in d])' 2>/dev/null || true
+  PEERS=$(ssh -o BatchMode=yes "${hosts[$i]}" "curl -fsS 'http://127.0.0.1:$((48001+i))/v1/peers'" || true)
+  echo "$PEERS" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d, "no peers"; assert all(p.get("connected") and p.get("path") for p in d), d; print([(p["name"],p["connected"],p.get("path"),p.get("mtu")) for p in d])' || {
+    echo "FAIL: host$((i+1)) peers not fully connected/pathed" >&2; echo "$PEERS" >&2; exit 1; }
   ssh -o BatchMode=yes "${hosts[$i]}" "ip -4 addr show stellaris0; ip route" | tail -3
 done
 echo '--- IPv4 overlay ping ---'
-ssh -o BatchMode=yes "$H1" 'ping -4 -c 3 -W 2 10.251.0.2'
-ssh -o BatchMode=yes "$H2" 'ping -4 -c 3 -W 2 10.251.0.3'
-ssh -o BatchMode=yes "$H1" 'ping -4 -c 3 -W 2 10.251.0.3'
+assert_ping4 "$H1" 10.251.0.2
+assert_ping4 "$H2" 10.251.0.3
+assert_ping4 "$H1" 10.251.0.3
 echo '--- 1000-byte IPv4 ping ---'
-ssh -o BatchMode=yes "$H1" 'ping -4 -c 3 -W 2 -s 1000 10.251.0.3'
+assert_ping4 "$H1" -s 1000 10.251.0.3
 echo '--- 2000-byte IPv4 ping (fragments) ---'
-ssh -o BatchMode=yes "$H1" 'ping -4 -c 3 -W 2 -M dont -s 2000 10.251.0.3'
+assert_ping4 "$H1" -M dont -s 2000 10.251.0.3
 echo '--- logs ---'
 for h in "${hosts[@]}"; do ssh -o BatchMode=yes "$h" "tail -20 $DIR/node*.log" 2>/dev/null || true; done
-ssh -o BatchMode=yes "$H1" 'ping -4 -c 2 -W 2 10.251.0.3 >/dev/null' && echo "OK: physical 3-host overlay IPv4 + fragmented ping works." 
+echo "OK: physical 3-host overlay IPv4 + fragmented ping works."

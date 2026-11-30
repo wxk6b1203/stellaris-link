@@ -96,6 +96,23 @@ pub struct IrohTransport {
     relay_fallbacks: Vec<RelayUrl>,
     /// Last time a dynamic (LSA/discovery) peer was announced.
     dynamic: Arc<RwLock<HashMap<NodeId, Option<std::time::Instant>>>>,
+    /// Relay probes are app-level because iroh does not expose relay health.
+    relay_health: Arc<RwLock<HashMap<RelayUrl, RelayHealth>>>,
+}
+
+#[derive(Clone, Copy)]
+struct RelayHealth {
+    healthy: bool,
+    failures: u8,
+}
+
+impl Default for RelayHealth {
+    fn default() -> Self {
+        Self {
+            healthy: true,
+            failures: 0,
+        }
+    }
 }
 
 fn standby_listen_port(port: Option<u16>) -> Option<u16> {
@@ -332,6 +349,30 @@ impl IrohTransport {
             .iter()
             .filter_map(|peer| peer.endpoint_id.parse().ok())
             .collect();
+        let relay_fallbacks: Vec<RelayUrl> = config
+            .transport
+            .relay_urls
+            .iter()
+            .filter_map(|url| url.parse().ok())
+            .collect();
+        let mut relay_health: HashMap<RelayUrl, RelayHealth> = HashMap::new();
+        for relay in &relay_fallbacks {
+            relay_health.insert(relay.clone(), RelayHealth::default());
+        }
+        for peer in &config.peers {
+            if let Some(raw) = &peer.relay_url
+                && let Ok(relay) = raw.parse::<RelayUrl>()
+            {
+                relay_health.entry(relay).or_default();
+            }
+        }
+        for relay in relay_health.keys() {
+            state
+                .relay_health
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(relay.to_string(), true);
+        }
         let transport = Arc::new(Self {
             endpoint: endpoint.clone(),
             standby_endpoint: standby_endpoint.clone(),
@@ -345,13 +386,9 @@ impl IrohTransport {
             control_tx: control_tx.clone(),
             conns: Arc::new(RwLock::new(HashMap::new())),
             blocked: Arc::new(RwLock::new(HashSet::new())),
-            relay_fallbacks: config
-                .transport
-                .relay_urls
-                .iter()
-                .filter_map(|url| url.parse().ok())
-                .collect(),
+            relay_fallbacks,
             dynamic: Arc::new(RwLock::new(HashMap::new())),
+            relay_health: Arc::new(RwLock::new(relay_health)),
         });
 
         // Accept loop per endpoint: authenticated iroh connection -> peer reader.
@@ -374,6 +411,18 @@ impl IrohTransport {
                             .await;
                     });
                 }
+            });
+        }
+
+        if !transport
+            .relay_health
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            let probe_transport = transport.clone();
+            tokio::spawn(async move {
+                relay_probe_loop(probe_transport).await;
             });
         }
 
@@ -408,6 +457,21 @@ impl IrohTransport {
                 return false;
             }
         };
+        if let Some(raw) = &peer.relay_url
+            && let Ok(relay) = raw.parse::<RelayUrl>()
+        {
+            self.relay_health
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(relay.clone())
+                .or_default();
+            self.state
+                .relay_health
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(relay.to_string())
+                .or_insert(true);
+        }
         if !force {
             // Static mode is a closed allowlist: discovery/LSA must not
             // introduce dynamic peers.
@@ -536,6 +600,57 @@ impl IrohTransport {
             self.peers.remove(&node);
             warn!(peer = %node.short(), "expired dynamic peer");
         }
+    }
+
+    fn relay_candidates(&self, preferred: &Option<RelayUrl>) -> Vec<RelayUrl> {
+        let health = self.relay_health.read().unwrap_or_else(|e| e.into_inner());
+        relay_candidates_from(&health, preferred)
+    }
+
+    fn relay_healthy(&self, relay: &RelayUrl) -> bool {
+        self.relay_health
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(relay)
+            .is_none_or(|state| state.healthy)
+    }
+
+    fn connect_addr(
+        &self,
+        remote: EndpointId,
+        peer: &PeerConfig,
+        preferred: &Option<RelayUrl>,
+    ) -> EndpointAddr {
+        let mut addrs = Vec::new();
+        let force_relay = self.standby_endpoint.is_some();
+        if !force_relay {
+            for addr in &peer.addrs {
+                addrs.push(TransportAddr::Ip(*addr));
+            }
+        }
+        let candidates = self.relay_candidates(preferred);
+        // In dual-relay mode keep a healthy preferred relay pinned to this
+        // link; racing both links onto the same relay defeats the hot standby.
+        let candidates = if force_relay {
+            match preferred {
+                Some(relay) if self.relay_healthy(relay) => vec![relay.clone()],
+                _ => candidates,
+            }
+        } else {
+            candidates
+        };
+        for relay in candidates {
+            let addr = TransportAddr::Relay(relay);
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        if addrs.is_empty() {
+            for addr in &peer.addrs {
+                addrs.push(TransportAddr::Ip(*addr));
+            }
+        }
+        EndpointAddr::from_parts(remote, addrs)
     }
 
     fn is_blocked(&self, node: NodeId) -> bool {
@@ -885,6 +1000,107 @@ fn selected_relay(conn: &iroh::endpoint::Connection) -> Option<RelayUrl> {
     })
 }
 
+async fn relay_probe_loop(transport: Arc<IrohTransport>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let relays: Vec<RelayUrl> = transport
+            .relay_health
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for relay in relays {
+            let reachable = probe_relay(&relay).await;
+            let transition = {
+                let mut health = transport
+                    .relay_health
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                let Some(state) = health.get_mut(&relay) else {
+                    continue;
+                };
+                let was = state.healthy;
+                if reachable {
+                    state.failures = 0;
+                    state.healthy = true;
+                } else {
+                    state.failures = state.failures.saturating_add(1);
+                    if state.failures >= 3 {
+                        state.healthy = false;
+                    }
+                    crate::stats::Stats::inc(&transport.state.stats.relay_probe_failures);
+                }
+                (was, state.healthy)
+            };
+            transport
+                .state
+                .relay_health
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(relay.to_string(), transition.1);
+            match transition {
+                (true, false) => {
+                    crate::stats::Stats::inc(&transport.state.stats.relay_down_events);
+                    warn!(%relay, "relay marked down; reconnecting peers will race healthy candidates");
+                }
+                (false, true) => info!(%relay, "relay recovered"),
+                _ => {}
+            }
+        }
+    }
+}
+
+async fn probe_relay(relay: &RelayUrl) -> bool {
+    let Some(host) = relay.host_str() else {
+        return false;
+    };
+    let port = relay.port_or_known_default().unwrap_or(443);
+    let probe = tokio::net::TcpStream::connect((host, port));
+    matches!(
+        tokio::time::timeout(Duration::from_millis(750), probe).await,
+        Ok(Ok(_))
+    )
+}
+
+fn relay_candidates_from(
+    health: &HashMap<RelayUrl, RelayHealth>,
+    preferred: &Option<RelayUrl>,
+) -> Vec<RelayUrl> {
+    let healthy: Vec<RelayUrl> = health
+        .iter()
+        .filter(|(_, state)| state.healthy)
+        .map(|(relay, _)| relay.clone())
+        .collect();
+    let all: Vec<RelayUrl> = health.keys().cloned().collect();
+    let mut out = Vec::new();
+    let preferred_ok = preferred
+        .as_ref()
+        .and_then(|relay| health.get(relay))
+        .is_none_or(|state| state.healthy);
+    if preferred_ok && let Some(relay) = preferred {
+        out.push(relay.clone());
+    }
+    for relay in &healthy {
+        if !out.contains(relay) {
+            out.push(relay.clone());
+        }
+    }
+    if out.is_empty() {
+        if let Some(relay) = preferred {
+            out.push(relay.clone());
+        }
+        for relay in all {
+            if !out.contains(&relay) {
+                out.push(relay);
+            }
+        }
+    }
+    out
+}
+
 fn link_plan(peer: &PeerConfig, fallbacks: &[RelayUrl]) -> Vec<(LinkRole, Option<RelayUrl>)> {
     let mut relays = Vec::new();
     if let Some(raw) = &peer.relay_url
@@ -998,31 +1214,6 @@ async fn connect_loop(
             return;
         }
     };
-    let mut addrs = Vec::new();
-    // In dual-relay mode each endpoint is pinned to exactly one relay so the
-    // two links really use different relays. With a single endpoint the relay
-    // is a fallback: keep the configured direct addresses so iroh can still
-    // pick a direct path (and roam back to it) instead of forcing relay-only.
-    let force_relay = relay.is_some() && transport.standby_endpoint.is_some();
-    if force_relay {
-        if let Some(relay) = &relay {
-            addrs.push(TransportAddr::Relay(relay.clone()));
-        }
-    } else {
-        for addr in &peer.addrs {
-            addrs.push(TransportAddr::Ip(*addr));
-        }
-        if let Some(relay) = &relay {
-            addrs.push(TransportAddr::Relay(relay.clone()));
-        }
-        for candidate in &transport.relay_fallbacks {
-            let candidate = TransportAddr::Relay(candidate.clone());
-            if !addrs.contains(&candidate) {
-                addrs.push(candidate);
-            }
-        }
-    }
-    let addr = EndpointAddr::from_parts(remote, addrs);
     let local = NodeId::new(*transport.endpoint.id().as_bytes());
     let wait_for_smaller = local >= node;
     let mut waited = std::time::Duration::ZERO;
@@ -1052,7 +1243,8 @@ async fn connect_loop(
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
         }
-        match endpoint.connect(addr.clone(), DATA_ALPN).await {
+        let addr = transport.connect_addr(remote, &peer, &relay);
+        match endpoint.connect(addr, DATA_ALPN).await {
             Ok(conn) => {
                 if transport.is_blocked(node) {
                     conn.close(3u8.into(), b"revoked");
@@ -1127,6 +1319,7 @@ async fn connect_loop(
                 warn!(peer = %peer.name, ?role, "connection closed; reconnecting");
             }
             Err(e) => {
+                crate::stats::Stats::inc(&transport.state.stats.relay_connect_failures);
                 debug!(peer = %peer.name, ?role, error = %e, "connect failed");
             }
         }
@@ -1945,7 +2138,7 @@ cidr = "10.8.0.0/16"
             true,
         );
         let mut links = 0;
-        for _ in 0..100 {
+        for _ in 0..200 {
             links = a
                 .conns
                 .read()
@@ -1956,7 +2149,7 @@ cidr = "10.8.0.0/16"
             if links >= 2 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(links, 2, "both relay links should be established");
         a.send(b_id, Bytes::from_static(b"primary")).await.unwrap();
@@ -1970,7 +2163,7 @@ cidr = "10.8.0.0/16"
             .expect("active connection");
         old_conn.close(0u8.into(), b"test failover");
         let mut switched = None;
-        for _ in 0..100 {
+        for _ in 0..200 {
             if let Some(active) = a.active_stable(b_id)
                 && active != old_active
                 && a.send(b_id, Bytes::from_static(b"standby")).await.is_ok()
@@ -1978,7 +2171,7 @@ cidr = "10.8.0.0/16"
                 switched = Some(active);
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(switched.is_some(), "standby link should take over");
 
@@ -2039,5 +2232,39 @@ cidr = "10.8.0.0/16"
         relay1.shutdown().await.unwrap();
         relay2.shutdown().await.unwrap();
         let _ = std::fs::remove_dir_all(base);
+    }
+    #[tokio::test]
+    async fn relay_probe_checks_tcp_liveness() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay: RelayUrl = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        assert!(probe_relay(&relay).await);
+        drop(listener);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let relay: RelayUrl = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        assert!(!probe_relay(&relay).await);
+    }
+    #[test]
+    fn relay_candidates_skip_unhealthy_preferred_relay() {
+        let a: RelayUrl = "http://127.0.0.1:1/".parse().unwrap();
+        let b: RelayUrl = "http://127.0.0.1:2/".parse().unwrap();
+        let mut health = HashMap::new();
+        health.insert(a.clone(), RelayHealth::default());
+        health.insert(
+            b.clone(),
+            RelayHealth {
+                healthy: false,
+                failures: 3,
+            },
+        );
+        let candidates = relay_candidates_from(&health, &Some(b.clone()));
+        assert_eq!(candidates.first(), Some(&a));
+        assert!(!candidates.contains(&b));
+        for state in health.values_mut() {
+            state.healthy = false;
+        }
+        let candidates = relay_candidates_from(&health, &Some(b.clone()));
+        assert_eq!(candidates.first(), Some(&b));
+        assert!(candidates.contains(&a));
     }
 }

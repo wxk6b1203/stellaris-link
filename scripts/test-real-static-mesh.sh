@@ -162,8 +162,10 @@ fail=0
 for i in "${!HOST_ARR[@]}"; do
   for j in "${!HOST_ARR[@]}"; do
     [[ "$j" == "$i" ]] && continue
-    if ! sshh "${HOST_ARR[$i]}" "ping -c 2 -W 3 10.77.0.$((j + 1)) >/dev/null 2>&1"; then
-      echo "FAIL: ping n$((i + 1)) -> n$((j + 1))" >&2
+    out=$(sshh "${HOST_ARR[$i]}" "ping -c 2 -W 3 10.77.0.$((j + 1)) 2>&1" || true)
+    if ! grep -q ' 0% packet loss' <<<"$out"; then
+      echo "FAIL: ping n$((i + 1)) -> n$((j + 1)) not 0% loss" >&2
+      echo "$out" >&2
       fail=1
     fi
   done
@@ -216,7 +218,6 @@ sleep 12
 LIVE_ID=$(sshh "${HOST_ARR[0]}" "curl -fsS -H 'Authorization: Bearer $TOKEN' http://127.0.0.1:$RAPI/v1/status" | python3 -c 'import json,sys;print(json.load(sys.stdin)["node_id"])')
 [[ "$LIVE_ID" == "$ROGUE_ID" ]] || {
   echo "FAIL: rogue agent did not start (log says: $(sshh "${HOST_ARR[0]}" "tail -2 $DIR/rogue.log"))" >&2; exit 1; }
-[[ "$(peer_connected 0 "$ROGUE_ID")" == 0 ]] || true
 # The rogue may briefly observe a QUIC-level "connected" before n2 closes it;
 # what matters is that n2 never admits it (no peer entry, no LSA, no grant).
 if api 1 /v1/peers | grep -q "$ROGUE_ID"; then

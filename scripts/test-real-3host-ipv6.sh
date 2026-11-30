@@ -64,17 +64,26 @@ TOML
   ssh -o BatchMode=yes "${hosts[$i]}" "cd $DIR; nohup $BIN --config node$((i+1)).toml > node$((i+1)).log 2>&1 & echo \$! > node$((i+1)).pid"
 done
 sleep 8
+assert_ping6() {
+  local host=$1; shift
+  local out
+  out=$(ssh -o BatchMode=yes "$host" "ping -6 -c 3 -W 2 $* 2>&1" || true)
+  grep -q ' 0% packet loss' <<<"$out" || { echo "FAIL: ping -6 $host $*" >&2; echo "$out" >&2; exit 1; }
+  echo "$out" | tail -2
+}
 for i in 0 1 2; do
   echo "== host$((i+1)) peers =="
-  ssh -o BatchMode=yes "${hosts[$i]}" "curl -fsS 'http://127.0.0.1:$((48001+i))/v1/peers'" | python3 -c 'import json,sys; d=json.load(sys.stdin); print([(p["name"],p["connected"],p.get("path"),p.get("mtu")) for p in d])' 2>/dev/null || true
+  PEERS=$(ssh -o BatchMode=yes "${hosts[$i]}" "curl -fsS 'http://127.0.0.1:$((48001+i))/v1/peers'" || true)
+  echo "$PEERS" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d, "no peers"; assert all(p.get("connected") and p.get("path") for p in d), d; print([(p["name"],p["connected"],p.get("path"),p.get("mtu")) for p in d])' || {
+    echo "FAIL: host$((i+1)) peers not fully connected/pathed" >&2; echo "$PEERS" >&2; exit 1; }
   ssh -o BatchMode=yes "${hosts[$i]}" "ip -6 addr show stellaris0; ip route" | tail -3
 done
 echo '--- IPv6 overlay ping ---'
-ssh -o BatchMode=yes "$H1" 'ping -6 -c 3 -W 2 fd00:251::2'
-ssh -o BatchMode=yes "$H2" 'ping -6 -c 3 -W 2 fd00:251::3'
-ssh -o BatchMode=yes "$H1" 'ping -6 -c 3 -W 2 fd00:251::3'
+assert_ping6 "$H1" fd00:251::2
+assert_ping6 "$H2" fd00:251::3
+assert_ping6 "$H1" fd00:251::3
 echo '--- 1200-byte IPv6 ping ---'
-ssh -o BatchMode=yes "$H1" 'ping -6 -c 3 -W 2 -s 1200 fd00:251::3'
+assert_ping6 "$H1" -s 1200 fd00:251::3
 echo '--- logs ---'
 for h in "${hosts[@]}"; do ssh -o BatchMode=yes "$h" "tail -20 $DIR/node*.log" 2>/dev/null || true; done
-ssh -o BatchMode=yes "$H1" 'ping -6 -c 2 -W 2 fd00:251::3 >/dev/null' && echo "OK: physical 3-host IPv6 overlay works." 
+echo "OK: physical 3-host IPv6 overlay works."

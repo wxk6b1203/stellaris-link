@@ -193,17 +193,22 @@ print(c.get("overlay_ip") or "")')
     sleep 0.5
   done
   [[ "$reached" == 1 ]] || { echo "FAIL: n$i got no credential/address" >&2; sshh "${HOST_ARR[$i]}" "tail -30 $DIR/n$i.log" >&2; exit 1; }
-  expected="10.66.0.$i"
-  [[ "${OVERLAYS[$((i - 1))]}" == "$expected" ]] || {
-    echo "FAIL: n$i got ${OVERLAYS[$((i - 1))]}, expected $expected" >&2; exit 1; }
   for _ in $(seq 1 40); do
-    sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '$expected'" && break
+    sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '$addr'" && break
     sleep 0.5
   done
-  sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '$expected'" || {
-    echo "FAIL: n$i TUN missing $expected" >&2; sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0" >&2; exit 1; }
-  echo "n$i -> $expected"
+  sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '$addr'" || {
+    echo "FAIL: n$i TUN missing $addr" >&2; sshh "${HOST_ARR[$i]}" "ip -4 addr show stellaris0" >&2; exit 1; }
+  echo "n$i -> $addr"
 done
+python3 - "${OVERLAYS[@]}" <<'PY'
+import ipaddress, sys
+ips = sys.argv[1:]
+assert len(ips) == len(set(ips)), f"duplicate overlay addresses: {ips}"
+net = ipaddress.ip_network("10.66.0.0/24")
+assert all(ipaddress.ip_address(ip) in net for ip in ips), ips
+print(f"{len(ips)} unique allocated addresses in 10.66.0.0/24")
+PY
 
 echo "== ipam leases"
 LEASES=$(sshh "${HOST_ARR[0]}" "curl -fsS -H 'x-stellaris-secret: $ADMIN' http://127.0.0.1:$CTRL_PORT/v1/ipam/leases")
@@ -231,7 +236,7 @@ echo "== overlay pings"
 for i in $(seq 1 $((N - 1))); do
   for j in $(seq 1 $((N - 1))); do
     [[ "$i" == "$j" ]] && continue
-    target="10.66.0.$j"
+    target="${OVERLAYS[$((j - 1))]}"
     ok=0
     for _ in $(seq 1 20); do
       if sshh "${HOST_ARR[$i]}" "ping -c 2 -W 3 $target >/dev/null 2>&1"; then ok=1; break; fi
@@ -252,42 +257,47 @@ sleep 2
 sshn "${HOST_ARR[1]}" "{ setsid $BIN --config $DIR/n1.toml; } >$DIR/n1b.log 2>&1 </dev/null & exit 0" || true
 for _ in $(seq 1 60); do sshq "${HOST_ARR[1]}" "curl -fsS --max-time 2 -H 'Authorization: Bearer $TOKEN' http://127.0.0.1:$((API_BASE + 1))/v1/status" >/dev/null 2>&1 && break; sleep 0.5; done
 addr=$(api 1 $((API_BASE + 1)) /v1/status | python3 -c 'import json,sys;d=json.load(sys.stdin);c=d.get("credential") or {};print(c.get("overlay_ip") or "")')
-[[ "$addr" == "10.66.0.1" ]] || { echo "FAIL: restarted n1 has $addr" >&2; exit 1; }
-echo "n1 kept 10.66.0.1"
+[[ "$addr" == "${OVERLAYS[0]}" ]] || { echo "FAIL: restarted n1 has $addr, expected ${OVERLAYS[0]}" >&2; exit 1; }
+echo "n1 kept ${OVERLAYS[0]}"
 
-echo "== hot reassign n1 to 10.66.0.9"
-code=$(sshh "${HOST_ARR[0]}" "curl -s -o /tmp/reassign.out -w '%{http_code}' --max-time 5 -H 'x-stellaris-secret: $ADMIN' -H 'content-type: application/json' -d '{\"ip\":\"10.66.0.9\"}' http://127.0.0.1:$CTRL_PORT/v1/ipam/leases/${NODE_IDS[0]}/reassign")
+OLD_IP="${OVERLAYS[0]}"
+NEW_IP=10.66.0.250
+for ip in "${OVERLAYS[@]}"; do
+  [[ "$ip" == "$NEW_IP" ]] && { echo "FAIL: test reassign IP $NEW_IP already allocated" >&2; exit 1; }
+done
+echo "== hot reassign n1 to $NEW_IP"
+code=$(sshh "${HOST_ARR[0]}" "curl -s -o /tmp/reassign.out -w '%{http_code}' --max-time 5 -H 'x-stellaris-secret: $ADMIN' -H 'content-type: application/json' -d '{\"ip\":\"$NEW_IP\"}' http://127.0.0.1:$CTRL_PORT/v1/ipam/leases/${NODE_IDS[0]}/reassign")
 [[ "$code" == "200" ]] || { echo "FAIL: reassign returned $code" >&2; sshh "${HOST_ARR[0]}" "cat /tmp/reassign.out" >&2; exit 1; }
 for _ in $(seq 1 80); do
   addr=$(api 1 $((API_BASE + 1)) /v1/status | python3 -c 'import json,sys;d=json.load(sys.stdin);c=d.get("credential") or {};print(c.get("overlay_ip") or "")')
-  [[ "$addr" == "10.66.0.9" ]] && break
+  [[ "$addr" == "$NEW_IP" ]] && break
   sleep 0.5
 done
-[[ "$addr" == "10.66.0.9" ]] || { echo "FAIL: n1 credential did not move to .9 (got $addr)" >&2; exit 1; }
+[[ "$addr" == "$NEW_IP" ]] || { echo "FAIL: n1 credential did not move to $NEW_IP (got $addr)" >&2; exit 1; }
 for _ in $(seq 1 80); do
-  sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '10.66.0.9'" && break
+  sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0 2>/dev/null | grep -q '$NEW_IP'" && break
   sleep 0.5
 done
-sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0 | grep -q '10.66.0.9'" || {
-  echo "FAIL: n1 TUN did not move to 10.66.0.9" >&2; sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0" >&2; exit 1; }
+sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0 | grep -q '$NEW_IP'" || {
+  echo "FAIL: n1 TUN did not move to $NEW_IP" >&2; sshh "${HOST_ARR[1]}" "ip -4 addr show stellaris0" >&2; exit 1; }
 # The old address is released into quarantine and must no longer answer.
 ok=0
 for _ in $(seq 1 40); do
-  if sshh "${HOST_ARR[2]}" "ping -c 2 -W 2 10.66.0.9 >/dev/null 2>&1"; then ok=1; break; fi
+  if sshh "${HOST_ARR[2]}" "ping -c 2 -W 2 $NEW_IP >/dev/null 2>&1"; then ok=1; break; fi
   sleep 1
 done
-[[ "$ok" == 1 ]] || { echo "FAIL: n2 cannot ping n1's new address .9" >&2; exit 1; }
-if sshh "${HOST_ARR[2]}" "ping -c 2 -W 2 10.66.0.1 >/dev/null 2>&1"; then
-  echo "FAIL: old address 10.66.0.1 still answers after reassign" >&2; exit 1
+[[ "$ok" == 1 ]] || { echo "FAIL: n2 cannot ping n1's new address $NEW_IP" >&2; exit 1; }
+if sshh "${HOST_ARR[2]}" "ping -c 2 -W 2 ${OVERLAYS[0]} >/dev/null 2>&1"; then
+  echo "FAIL: old address ${OVERLAYS[0]} still answers after reassign" >&2; exit 1
 fi
 LEASES=$(sshh "${HOST_ARR[0]}" "curl -fsS -H 'x-stellaris-secret: $ADMIN' http://127.0.0.1:$CTRL_PORT/v1/ipam/leases")
-echo "$LEASES" | python3 -c "import json,sys; d=json.load(sys.stdin); assert any(q['ip']=='10.66.0.9' for q in d['leases']), d; assert any(q['ip']=='10.66.0.1' for q in d.get('quarantine',[])), d" || {
+echo "$LEASES" | python3 -c "import json,sys; d=json.load(sys.stdin); assert any(q['ip']=='$NEW_IP' for q in d['leases']), d; assert any(q['ip']=='$OLD_IP' for q in d.get('quarantine',[])), d" || {
   echo "FAIL: lease/quarantine state wrong after reassign" >&2; echo "$LEASES" >&2; exit 1; }
-echo "n1 hot-reassigned .1 -> .9 (old address quarantined)"
+echo "n1 hot-reassigned $OLD_IP -> $NEW_IP (old address quarantined)"
 
 echo "== revoking the last member releases its lease"
 LAST=$((N - 1))
-REVOKED_IP="10.66.0.$LAST"
+REVOKED_IP="${OVERLAYS[$((LAST - 1))]}"
 code=$(sshh "${HOST_ARR[0]}" "curl -s -o /tmp/revoke.out -w '%{http_code}' --max-time 5 -H 'x-stellaris-secret: $ADMIN' -H 'content-type: application/json' -d '{\"node_id\":\"${NODE_IDS[$((LAST - 1))]}\"}' http://127.0.0.1:$CTRL_PORT/v1/revoke")
 [[ "$code" == "200" ]] || { echo "FAIL: revoke returned $code" >&2; sshh "${HOST_ARR[0]}" "cat /tmp/revoke.out" >&2; exit 1; }
 sleep 2

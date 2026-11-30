@@ -10,7 +10,7 @@ CTRL="$BIN_DIR/stellaris-controller"
 DIR="${DIR:-/tmp/stellaris-iroh-raft}"
 rm -rf "$DIR"; mkdir -p "$DIR"
 PIDS=()
-cleanup(){ for p in "${PIDS[@]:-}"; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$DIR"; }
+cleanup(){ [ -n "${AGENT_PID:-}" ] && kill -9 "$AGENT_PID" 2>/dev/null || true; for p in "${PIDS[@]:-}"; do kill -9 "$p" 2>/dev/null || true; done; rm -rf "$DIR"; }
 trap cleanup EXIT
 SECRET="ctrl-secret"; RAFT="raft-secret"
 status(){ curl -fsS --max-time 5 2>/dev/null -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:$((48500+$1))/v1/status"; }
@@ -92,7 +92,7 @@ if model "$FOLLOWER" | python3 -c 'import json,sys;m=json.load(sys.stdin);sys.ex
   echo "FAIL: follower applied an iroh LSA locally" >&2
   exit 1
 fi
-grep -qE "raft write failed|RAFT|raft" "$DIR/member-follower.log" || true
+grep -qE "raft write failed|RAFT|raft" "$DIR/member-follower.log" || { echo "FAIL: follower did not log a Raft rejection" >&2; tail -20 "$DIR/member-follower.log" >&2; exit 1; }
 echo "follower did not apply the iroh LSA"
 stop_member
 

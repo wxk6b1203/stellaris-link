@@ -8,7 +8,7 @@
 # Optional: ELECTION_MS (default 1000), LOSS (default 20%), DELAY (default 50ms).
 # netem is applied only to egress towards the other two controller IPs, so the
 # orchestrating SSH session keeps a clean path. Requires root and tc/u32.
-set -u
+set -euo pipefail
 H1="${H1:?}"; H2="${H2:?}"; H3="${H3:?}"
 IP1="${H1##*@}"; IP2="${H2##*@}"; IP3="${H3##*@}"
 BIN="${BIN:-/opt/stellaris/stellaris-controller}"
@@ -52,8 +52,11 @@ log "apply netem loss=$LOSS delay=$DELAY on egress to peer controllers"
 for i in 0 1 2; do
   h="${hosts[$i]}"; a="${ips[$(((i+1)%3))]}"; b="${ips[$(((i+2)%3))]}"
   sshx "$h" "tc qdisc replace dev eth0 root handle 1: prio && tc qdisc replace dev eth0 parent 1:3 handle 30: netem delay $DELAY loss $LOSS && tc filter add dev eth0 parent 1:0 protocol ip prio 1 u32 match ip dst $a/32 flowid 1:3 && tc filter add dev eth0 parent 1:0 protocol ip prio 1 u32 match ip dst $b/32 flowid 1:3" || { log "FAIL: netem on $h"; exit 1; }
+  sshx "$h" "tc qdisc show dev eth0" | grep -q 'netem' || { log "FAIL: netem not active on $h"; exit 1; }
 done
-sshx "$H1" "ping -c 5 -q $IP2 2>/dev/null | tail -2"
+LOSS_OUT=$(sshx "$H1" "ping -c 5 -q $IP2 2>&1" || true)
+echo "$LOSS_OUT" | tail -2
+grep -Eq '[1-4][0-9]% packet loss|100% packet loss' <<<"$LOSS_OUT" || { log "FAIL: injected loss was not observed"; exit 1; }
 
 for i in 0 1 2; do
   boot=false; [ "$i" = 0 ] && boot=true

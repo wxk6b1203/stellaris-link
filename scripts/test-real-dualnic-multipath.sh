@@ -73,20 +73,28 @@ echo "B -> A selected path_addr: $initial path_count=$(path_count)"
 selected="${initial%:*}"
 other="$P1B"; [[ "$selected" == "$P1B" ]] && other="$P1"
 if [[ "$selected" == "$P1B" ]]; then
+  before="$(path_addr)"
   echo '--- RTT-based path selection (delay .164 by 100ms) ---'
   ssh -o BatchMode=yes "$H1" 'tc qdisc add dev eth1 root netem delay 100ms'
   sleep 12
-  echo "after delay: $(path_addr) path_count=$(path_count)"
+  after_delay="$(path_addr)"
+  echo "after delay: $after_delay path_count=$(path_count)"
   ssh -o BatchMode=yes "$H1" 'tc qdisc del dev eth1 root'
   sleep 2
+  [[ -n "$after_delay" && "$after_delay" != "$before" ]] || {
+    echo "FAIL: RTT-aware path selection not implemented (still $before)" >&2; exit 1; }
   echo '--- loss-based path selection (20% loss on .164) ---'
   ssh -o BatchMode=yes "$H1" 'tc qdisc add dev eth1 root netem loss 20%'
   sleep 12
-  echo "after loss: $(path_addr) path_count=$(path_count)"
+  after_loss="$(path_addr)"
+  echo "after loss: $after_loss path_count=$(path_count)"
   ssh -o BatchMode=yes "$H1" 'tc qdisc del dev eth1 root'
   sleep 2
+  [[ -n "$after_loss" && "$after_loss" != "$after_delay" ]] || {
+    echo "FAIL: loss-aware path selection not implemented (still $after_delay)" >&2; exit 1; }
 else
-  echo "SKIP RTT/loss selection: selected path is $selected, not .164"
+  echo "SKIP: selected path is $selected, not the delayed .164; this is not a pass" >&2
+  exit 2
 fi
 ssh -o BatchMode=yes "$H2" "iptables -I OUTPUT -p udp -d $selected -j REJECT; iptables -I INPUT -p udp -s $selected -j REJECT"
 changed=""

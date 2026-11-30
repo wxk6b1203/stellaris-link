@@ -1,8 +1,9 @@
 //! TUN dataplane: IP packets over iroh datagrams.
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, bail};
@@ -192,6 +193,7 @@ pub async fn start(
         state.config.network.cidr,
         state.config.dataplane.allow_default_route,
         state.config.dataplane.replace_existing_routes,
+        PathBuf::from(&state.config.node.state_dir).join("route-journal.json"),
     );
 
     let queue_depth = state.config.qos.queue_depth.unwrap_or(4096);
@@ -331,11 +333,9 @@ fn spawn_route_reconciler(
     overlay: ipnet::IpNet,
     allow_default_route: bool,
     replace_existing_routes: bool,
+    journal_path: PathBuf,
 ) {
-    let guard = Arc::new(InstalledRoutes {
-        tun: tun_name.clone(),
-        prefixes: Mutex::new(std::collections::BTreeSet::new()),
-    });
+    let guard = Arc::new(InstalledRoutes::new(tun_name.clone(), journal_path));
     tokio::spawn(async move {
         let mut changed = routes.subscribe();
         loop {
@@ -361,7 +361,7 @@ fn spawn_route_reconciler(
             for prefix in desired.difference(&installed).copied().collect::<Vec<_>>() {
                 match route_state(prefix, &tun_name) {
                     RouteState::Free | RouteState::Ours => {
-                        if install_os_route(prefix, &tun_name) {
+                        if guard.install(prefix, false) {
                             guard
                                 .prefixes
                                 .lock()
@@ -371,7 +371,7 @@ fn spawn_route_reconciler(
                     }
                     RouteState::Foreign if replace_existing_routes => {
                         warn!(%prefix, "replacing a foreign OS route (dataplane.replace_existing_routes)");
-                        if install_os_route(prefix, &tun_name) {
+                        if guard.install(prefix, true) {
                             guard
                                 .prefixes
                                 .lock()
@@ -385,12 +385,7 @@ fn spawn_route_reconciler(
                 }
             }
             for prefix in installed.difference(&desired).copied().collect::<Vec<_>>() {
-                remove_os_route(prefix, &tun_name);
-                guard
-                    .prefixes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&prefix);
+                guard.remove(prefix);
             }
             tokio::select! {
                 result = changed.changed() => {
@@ -428,15 +423,13 @@ fn is_default_prefix(prefix: &ipnet::IpNet) -> bool {
 #[cfg(target_os = "linux")]
 fn route_state_from(tun: &str, output: &str) -> RouteState {
     let mut seen = false;
-    let ours = format!("proto {ROUTE_PROTO}");
-    let dev = format!("dev {tun}");
     for line in output.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         seen = true;
-        if line.contains(&dev) && line.contains(&ours) {
+        if route_field_is(line, "dev", tun) && route_field_is(line, "proto", ROUTE_PROTO) {
             return RouteState::Ours;
         }
     }
@@ -478,20 +471,256 @@ fn route_state(_prefix: ipnet::IpNet, _tun: &str) -> RouteState {
     RouteState::Free
 }
 
-/// Owns installed OS routes and removes them when the dataplane shuts down.
+/// A route that was replaced with `replace_existing_routes`. The original
+/// `ip route show` lines are journaled before the TUN route is installed so a
+/// crash can restore the host route on the next start.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct RouteJournal {
+    entries: Vec<RouteJournalEntry>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct RouteJournalEntry {
+    prefix: String,
+    lines: Vec<String>,
+}
+
+/// Owns installed OS routes, restores replaced foreign routes, and journaled
+/// crash recovery.
 struct InstalledRoutes {
     tun: String,
     prefixes: Mutex<std::collections::BTreeSet<ipnet::IpNet>>,
+    backup: Mutex<BTreeMap<ipnet::IpNet, Vec<String>>>,
+    journal: PathBuf,
+}
+
+impl InstalledRoutes {
+    fn new(tun: String, journal: PathBuf) -> Self {
+        let routes = Self {
+            tun,
+            prefixes: Mutex::new(std::collections::BTreeSet::new()),
+            backup: Mutex::new(BTreeMap::new()),
+            journal,
+        };
+        #[cfg(target_os = "linux")]
+        {
+            routes.recover_journal();
+            routes.remove_orphans();
+        }
+        routes
+    }
+
+    fn install(&self, prefix: ipnet::IpNet, foreign: bool) -> bool {
+        if foreign {
+            let lines = capture_os_route(prefix, &self.tun);
+            self.backup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(prefix, lines);
+            // Journal before touching the host route: a crash between these
+            // two steps can still restore the original on next start.
+            self.save_journal();
+        }
+        let ok = install_os_route(prefix, &self.tun);
+        if !ok && foreign {
+            self.backup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&prefix);
+            self.save_journal();
+        }
+        ok
+    }
+
+    fn remove(&self, prefix: ipnet::IpNet) {
+        remove_os_route(prefix, &self.tun);
+        let saved = self
+            .backup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&prefix);
+        if let Some(lines) = saved {
+            restore_os_route(prefix, &lines);
+        }
+        self.prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&prefix);
+        self.save_journal();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn save_journal(&self) {
+        let entries: Vec<RouteJournalEntry> = self
+            .backup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(prefix, lines)| RouteJournalEntry {
+                prefix: prefix.to_string(),
+                lines: lines.clone(),
+            })
+            .collect();
+        if entries.is_empty() {
+            let _ = std::fs::remove_file(&self.journal);
+            return;
+        }
+        let journal = RouteJournal { entries };
+        let Ok(bytes) = serde_json::to_vec_pretty(&journal) else {
+            return;
+        };
+        let _ = crate::fsutil::write_atomic(&self.journal, &bytes);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn save_journal(&self) {}
+
+    #[cfg(target_os = "linux")]
+    fn recover_journal(&self) {
+        let Ok(bytes) = std::fs::read(&self.journal) else {
+            return;
+        };
+        let journal: RouteJournal = match serde_json::from_slice(&bytes) {
+            Ok(journal) => journal,
+            Err(e) => {
+                warn!(path = %self.journal.display(), error = %e, "ignoring corrupt route journal");
+                let _ = std::fs::remove_file(&self.journal);
+                return;
+            }
+        };
+        for entry in journal.entries {
+            let Ok(prefix) = entry.prefix.parse::<ipnet::IpNet>() else {
+                continue;
+            };
+            remove_os_route(prefix, &self.tun);
+            if !entry.lines.is_empty() {
+                info!(%prefix, "restoring host route replaced before crash");
+                restore_os_route(prefix, &entry.lines);
+            }
+        }
+        let _ = std::fs::remove_file(&self.journal);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)]
+    fn recover_journal(&self) {}
+
+    /// Remove proto-240 routes left by a previous process when there was no
+    /// journal (e.g. crash after install of a previously-free prefix).
+    #[cfg(target_os = "linux")]
+    fn remove_orphans(&self) {
+        for family in ["-4", "-6"] {
+            let output = std::process::Command::new("ip")
+                .args([family, "route", "show", "proto", ROUTE_PROTO])
+                .output();
+            let Ok(output) = output else { continue };
+            if !output.status.success() {
+                continue;
+            }
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if !route_field_is(line, "dev", &self.tun) {
+                    continue;
+                }
+                let Some(prefix) = line.split_whitespace().next() else {
+                    continue;
+                };
+                let Ok(prefix) = prefix.parse::<ipnet::IpNet>() else {
+                    continue;
+                };
+                debug!(%prefix, tun = %self.tun, "removing orphaned OS route");
+                remove_os_route(prefix, &self.tun);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[allow(dead_code)]
+    fn remove_orphans(&self) {}
 }
 
 impl Drop for InstalledRoutes {
     fn drop(&mut self) {
-        let prefixes = self.prefixes.lock().unwrap_or_else(|e| e.into_inner());
-        for prefix in prefixes.iter() {
-            remove_os_route(*prefix, &self.tun);
+        let prefixes: Vec<_> = self
+            .prefixes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        for prefix in prefixes {
+            self.remove(prefix);
+        }
+        let _ = std::fs::remove_file(&self.journal);
+    }
+}
+
+/// True when a whitespace token sequence contains `field value` as adjacent
+/// tokens. Unlike substring matching this cannot confuse `stellaris0` with
+/// `stellaris0x` or `proto 240` with `proto 2400`.
+#[cfg(target_os = "linux")]
+fn route_field_is(line: &str, field: &str, value: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token == field {
+            return tokens.next() == Some(value);
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn capture_os_route(prefix: ipnet::IpNet, tun: &str) -> Vec<String> {
+    let mut command = std::process::Command::new("ip");
+    if matches!(prefix, ipnet::IpNet::V6(_)) {
+        command.arg("-6");
+    }
+    let output = command
+        .args(["route", "show", &prefix.to_string()])
+        .output();
+    let Ok(output) = output else {
+        warn!(%prefix, "failed to capture the route being replaced");
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !(route_field_is(line, "dev", tun) && route_field_is(line, "proto", ROUTE_PROTO))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture_os_route(_prefix: ipnet::IpNet, _tun: &str) -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(target_os = "linux")]
+fn restore_os_route(prefix: ipnet::IpNet, lines: &[String]) {
+    for line in lines {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.is_empty() || route_field_is(line, "proto", ROUTE_PROTO) {
+            continue;
+        }
+        let mut command = std::process::Command::new("ip");
+        if matches!(prefix, ipnet::IpNet::V6(_)) {
+            command.arg("-6");
+        }
+        let status = command.args(["route", "replace"]).args(&tokens).status();
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => warn!(%prefix, code = ?s.code(), "failed to restore replaced host route"),
+            Err(e) => warn!(%prefix, error = %e, "failed to start ip route restore"),
         }
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+fn restore_os_route(_prefix: ipnet::IpNet, _lines: &[String]) {}
 
 #[cfg(target_os = "linux")]
 fn install_os_route(prefix: ipnet::IpNet, tun: &str) -> bool {
@@ -560,6 +789,11 @@ fn install_os_route(prefix: ipnet::IpNet, tun: &str) -> bool {
             tun,
         ])
         .status();
+    match &status {
+        Ok(s) if s.success() => {}
+        Ok(s) => warn!(%prefix, %tun, code = ?s.code(), "macOS route add failed"),
+        Err(e) => warn!(%prefix, %tun, error = %e, "failed to spawn macOS route"),
+    }
     matches!(status, Ok(s) if s.success())
 }
 
@@ -570,7 +804,7 @@ fn remove_os_route(prefix: ipnet::IpNet, tun: &str) {
     } else {
         "-inet"
     };
-    let _ = std::process::Command::new("route")
+    let status = std::process::Command::new("route")
         .args([
             "-n",
             "delete",
@@ -581,6 +815,11 @@ fn remove_os_route(prefix: ipnet::IpNet, tun: &str) {
             tun,
         ])
         .status();
+    match status {
+        Ok(s) if s.success() => {}
+        Ok(s) => warn!(%prefix, %tun, code = ?s.code(), "macOS route delete failed"),
+        Err(e) => warn!(%prefix, %tun, error = %e, "failed to spawn macOS route delete"),
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1714,6 +1953,19 @@ overlay_ip = "10.7.0.2"
             route_state_from("stellaris0", untagged),
             RouteState::Foreign
         );
+        // Token matching must not mistake a longer interface/proto name.
+        let longer_dev = "10.9.0.0/16 dev stellaris0x proto 240 scope link";
+        assert_eq!(
+            route_state_from("stellaris0", longer_dev),
+            RouteState::Foreign
+        );
+        let longer_proto = "10.9.0.0/16 dev stellaris0 proto 2400 scope link";
+        assert_eq!(
+            route_state_from("stellaris0", longer_proto),
+            RouteState::Foreign
+        );
+        assert!(route_field_is(&ours, "dev", "stellaris0"));
+        assert!(!route_field_is(&longer_dev, "proto", ROUTE_PROTO));
     }
 
     #[test]

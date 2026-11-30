@@ -166,7 +166,7 @@ async fn put_policy(
             e.to_string(),
         )
     })?;
-    std::fs::write(&path, bytes).map_err(|e| {
+    crate::fsutil::write_atomic(&path, &bytes).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "IO",
@@ -206,6 +206,11 @@ async fn status(
         "acl_hits": state.policy.read().unwrap_or_else(|e| e.into_inner()).acl_hits(),
         "qos_classes": state.policy.read().unwrap_or_else(|e| e.into_inner()).qos_classes(),
         "stats": state.stats.snapshot(),
+        "relays": state
+            .relay_health
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone(),
         "network_id": state.network.to_string(),
         "network_name": state.config.network.name,
         "cidr": state.config.network.cidr.to_string(),
@@ -289,6 +294,19 @@ stellaris_reassembly_entries {}\n",
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len(),
+    );
+    let (relay_total, relay_down) = {
+        let relays = state.relay_health.read().unwrap_or_else(|e| e.into_inner());
+        (
+            relays.len(),
+            relays.values().filter(|healthy| !**healthy).count(),
+        )
+    };
+    let body = format!(
+        "{body}# TYPE stellaris_relay_total gauge\nstellaris_relay_total {relay_total}\n# TYPE stellaris_relay_down gauge\nstellaris_relay_down {relay_down}\n# TYPE stellaris_relay_probe_failures_total counter\nstellaris_relay_probe_failures_total {}\n# TYPE stellaris_relay_down_events_total counter\nstellaris_relay_down_events_total {}\n# TYPE stellaris_relay_connect_failures_total counter\nstellaris_relay_connect_failures_total {}\n",
+        load(&stats.relay_probe_failures),
+        load(&stats.relay_down_events),
+        load(&stats.relay_connect_failures),
     );
     let revision = state
         .credential()

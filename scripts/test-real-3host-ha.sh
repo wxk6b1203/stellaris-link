@@ -84,6 +84,14 @@ for _ in $(seq 1 120); do
 done
 [[ -n "${L:-}" ]] || { echo "FAIL: no leader" >&2; for h in "${hosts[@]}"; do ssh "$h" "tail -40 $DIR/ctrl*.log" 2>/dev/null || true; done; exit 1; }
 echo "physical leader=$L"
+MTLS_OUT=$(ssh -o BatchMode=yes "$H1" "timeout 3 openssl s_client -connect $P1:7901 -CAfile $DIR/tls/ca.pem -quiet </dev/null 2>&1" || true)
+grep -Eqi 'certificate required|handshake failure|alert|verify error' <<<"$MTLS_OUT" || {
+  echo "FAIL: Raft mTLS accepted a client without a certificate" >&2
+  echo "$MTLS_OUT" >&2
+  exit 1
+}
+echo "raft mTLS rejects missing client certificate"
+
 LSA=$(python3 - <<'PY'
 import json
 print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101010101010101","seq":1,"zone":None,"links":[],"prefixes":[{"prefix":"192.168.250.0/24","metric":0}],"overlay_ip":"10.250.0.10","addrs":[]}))
@@ -91,7 +99,11 @@ PY
 )
 ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA' 'http://${pips[$((L-1))]}:7801/v1/lsa'" >/dev/null
 sleep 1
-ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((L-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d; print("physical snapshot ok")'
+for i in 1 2 3; do
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+    echo "FAIL: replica $i snapshot missing member" >&2; exit 1; }
+done
+echo "physical snapshot ok on all 3 replicas"
 ssh -o BatchMode=yes "${hosts[$((L-1))]}" "kill -9 \$(cat $DIR/ctrl$L.pid)"
 for _ in $(seq 1 160); do
   for i in 1 2 3; do
@@ -112,5 +124,10 @@ PY
 )
 ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA2' 'http://${pips[$((NL-1))]}:7801/v1/lsa'" >/dev/null
 sleep 1
-ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((NL-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d; print("physical failover snapshot ok")'
+for i in 1 2 3; do
+  [[ "$i" == "$L" ]] && continue
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+    echo "FAIL: replica $i snapshot missing member after failover" >&2; exit 1; }
+done
+echo "physical failover snapshot ok on surviving replicas"
 echo "OK: physical 3-host controller HA + mTLS + failover with a pre-registered member works."

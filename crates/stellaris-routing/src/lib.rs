@@ -576,7 +576,7 @@ impl RouteEngine {
         });
         let json =
             serde_json::to_vec_pretty(&intents).map_err(|e| RoutingError::Json(e.to_string()))?;
-        std::fs::write(path, json).map_err(|e| RoutingError::Io(e.to_string()))
+        write_atomic(path.as_ref(), &json).map_err(|e| RoutingError::Io(e.to_string()))
     }
 
     pub fn load(&self, path: impl AsRef<Path>) -> Result<(), RoutingError> {
@@ -590,6 +590,36 @@ impl RouteEngine {
         self.import(intents)?;
         Ok(())
     }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let nonce = format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    );
+    let tmp = path.with_extension(nonce);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, path)?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,6 +850,37 @@ mod tests {
         e.drain(peer(2), 0, false).unwrap();
         assert!(e.routes(RouteView::Intent).is_empty());
         assert!(e.routes(RouteView::Rib).is_empty());
+    }
+
+    #[test]
+    fn save_writes_atomically_and_leaves_no_temp_files() {
+        let e = engine();
+        e.add_static(
+            "10.0.0.0/16".parse().unwrap(),
+            peer(2),
+            None,
+            Some(10),
+            None,
+            false,
+            None,
+            "test",
+        )
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("stellaris-route-save-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routes.json");
+        e.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let intents: Vec<IntentRecord> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(intents.len(), 1);
+        let temps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "temporary files left behind: {temps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Chengdu netns: real agent traffic through a PTB blackhole, then recovery.
-HOST="${HOST:-root@47.109.58.88}"
+HOST="${HOST:?set HOST to a host with the a/r2/b netns topology}"
 BIN="${BIN:-/opt/stellaris/stellaris-agent}"
 DIR=/opt/stellaris/pmtud-bh
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/stellaris-bh.XXXXXX")"
@@ -112,6 +112,12 @@ scp -q "$TMP/server.py" "$HOST:$DIR/server.py"; scp -q "$TMP/client.py" "$HOST:$
 ssh -o BatchMode=yes "$HOST" "ip netns exec b nohup python3 -m http.server 8082 --bind 10.71.0.2 >$DIR/http.log 2>&1 & echo \$! >$DIR/http.pid; ip netns exec b nohup python3 $DIR/server.py >$DIR/server.log 2>&1 & echo \$! >$DIR/server.pid; ip netns exec a nohup python3 $DIR/client.py >$DIR/client.log 2>&1 & echo \$! >$DIR/client.pid"
 sleep 5
 echo '--- baseline client log ---'; ssh -o BatchMode=yes "$HOST" "cat $DIR/client.log"
+BASELINE_BYTES=$(ssh -o BatchMode=yes "$HOST" "grep -o 'BYTES [0-9]*' $DIR/client.log | tail -1 | awk '{print \$2}'" 2>/dev/null || true)
+[[ -n "$BASELINE_BYTES" && "$BASELINE_BYTES" -gt 1000000 ]] || {
+  echo "FAIL: baseline transfer did not produce >1MB (got '$BASELINE_BYTES')" >&2
+  ssh -o BatchMode=yes "$HOST" "tail -30 $DIR/client.log; tail -30 $DIR/server.log" >&2
+  exit 1
+}
 # lower MTU and blackhole PTB at r2
 ssh -o BatchMode=yes "$HOST" 'ip netns exec r2 ip link set r2b mtu 1100; ip netns exec b ip link set b0 mtu 1100; ip netns exec r2 iptables -I OUTPUT -p icmp --icmp-type fragmentation-needed -j DROP'
 echo '--- blackhole applied (15s) ---'
@@ -134,4 +140,8 @@ echo '--- client final ---'; ssh -o BatchMode=yes "$HOST" "cat $DIR/client.log"
 echo '--- agent log tail ---'; ssh -o BatchMode=yes "$HOST" "tail -20 $DIR/a.log"
 echo '--- server/client cleanup ---'
 ssh -o BatchMode=yes "$HOST" 'kill $(cat /opt/stellaris/pmtud-bh/server.pid) $(cat /opt/stellaris/pmtud-bh/client.pid) 2>/dev/null || true'
-echo "OK: blackhole test completed (inspect logs)."
+FINAL_BYTES=$(ssh -o BatchMode=yes "$HOST" "grep -o 'TOTAL [0-9]*' $DIR/client.log | tail -1 | awk '{print \$2}'" 2>/dev/null || true)
+[[ -n "$FINAL_BYTES" ]] || { echo "FAIL: client never reported TOTAL" >&2; exit 1; }
+[[ "$http_ok" == 1 ]] || { echo "FAIL: overlay HTTP did not recover after PTB restore" >&2; exit 1; }
+echo "baseline_bytes=$BASELINE_BYTES final_bytes=$FINAL_BYTES new_http_ok=$http_ok"
+echo "OK: blackhole test produced data and recovered (inspect logs for gap duration)."

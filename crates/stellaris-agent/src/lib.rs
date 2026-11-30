@@ -9,6 +9,7 @@ pub mod controller_raft;
 pub use stellaris_types::credential;
 pub mod dataplane;
 pub mod discovery;
+pub mod fsutil;
 pub mod gateway;
 pub mod identity;
 pub mod link_state;
@@ -64,6 +65,8 @@ pub struct AgentState {
     pub dataplane_handle: Arc<std::sync::Mutex<Option<crate::dataplane::DataplaneHandle>>>,
     pub policy: Arc<RwLock<policy::Policy>>,
     pub stats: Arc<stats::Stats>,
+    /// Relay URL -> healthy, updated by the transport health probe.
+    pub relay_health: Arc<RwLock<BTreeMap<String, bool>>>,
     pub reassembly: Arc<std::sync::Mutex<reassembly::Reassembler>>,
     pub started_at: Instant,
 }
@@ -299,6 +302,7 @@ impl AgentState {
             dataplane_handle: Arc::new(std::sync::Mutex::new(None)),
             policy,
             stats: Arc::new(stats::Stats::default()),
+            relay_health: Arc::new(RwLock::new(BTreeMap::new())),
             reassembly: Arc::new(std::sync::Mutex::new(reassembly::Reassembler::default())),
             started_at: Instant::now(),
         })

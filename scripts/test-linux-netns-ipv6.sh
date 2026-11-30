@@ -122,12 +122,22 @@ ip netns exec sc env RUST_LOG=stellaris_agent::dataplane=debug,stellaris_agent::
 sleep 14
 echo '--- IPv6 routes ---'
 for ns in sa sb sc; do echo "== $ns"; ip netns exec $ns ip -6 addr show stellaris0 2>&1 || true; ip netns exec $ns ip -6 route; done
+assert_ping6() {
+  local ns=$1; shift
+  local out
+  if ! out=$(ip netns exec "$ns" ping -6 -c 3 -W 2 "$@" 2>&1); then
+    echo "FAIL: ping6 $ns $* " >&2; echo "$out" >&2; exit 1
+  fi
+  grep -q ' 0% packet loss' <<<"$out" || {
+    echo "FAIL: ping6 $ns $* did not report 0% loss" >&2; echo "$out" >&2; exit 1; }
+  echo "$out" | tail -2
+}
 echo '--- ping6 A -> C ---'
-ip netns exec sa ping -6 -c 3 -W 2 fd00:115::3 || true
+assert_ping6 sa fd00:115::3
 echo '--- ping6 C -> A ---'
-ip netns exec sc ping -6 -c 3 -W 2 fd00:115::1 || true
+assert_ping6 sc fd00:115::1
 echo '--- ping6 A -> C 1000 bytes ---'
-ip netns exec sa ping -6 -c 3 -s 1000 -W 2 fd00:115::3 || true
+assert_ping6 sa -s 1000 fd00:115::3
 echo '--- logs ---'
 for f in "$DIR"/{a,b,c}.log; do echo "===$f"; grep -E 'ipv6|inbound mesh|dropped|no transit|deliver|forward|error' "$f" | tail -30; done
 if ip netns exec sa ping -6 -c 2 -W 2 fd00:115::3 >/dev/null 2>&1 && ip netns exec sc ping -6 -c 2 -W 2 fd00:115::1 >/dev/null 2>&1; then

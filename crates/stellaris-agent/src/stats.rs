@@ -20,6 +20,9 @@ pub struct Stats {
     pub mtu_ptb_sent: AtomicU64,
     pub mtu_changes: AtomicU64,
     pub mtu_current: AtomicU64,
+    pub relay_probe_failures: AtomicU64,
+    pub relay_down_events: AtomicU64,
+    pub relay_connect_failures: AtomicU64,
     /// Per-QoS-class rate-limit drops (class index in the policy file).
     pub qos_class_limited: [AtomicU64; 64],
 }
@@ -44,6 +47,9 @@ impl Default for Stats {
             mtu_ptb_sent: AtomicU64::new(0),
             mtu_changes: AtomicU64::new(0),
             mtu_current: AtomicU64::new(0),
+            relay_probe_failures: AtomicU64::new(0),
+            relay_down_events: AtomicU64::new(0),
+            relay_connect_failures: AtomicU64::new(0),
             qos_class_limited: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -90,6 +96,9 @@ impl Stats {
             "mtu_ptb_sent": self.mtu_ptb_sent.load(Ordering::Relaxed),
             "mtu_changes": self.mtu_changes.load(Ordering::Relaxed),
             "mtu_current": self.mtu_current.load(Ordering::Relaxed),
+            "relay_probe_failures": self.relay_probe_failures.load(Ordering::Relaxed),
+            "relay_down_events": self.relay_down_events.load(Ordering::Relaxed),
+            "relay_connect_failures": self.relay_connect_failures.load(Ordering::Relaxed),
             "qos_class_limited": per_class,
         })
     }

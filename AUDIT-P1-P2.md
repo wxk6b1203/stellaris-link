@@ -102,7 +102,7 @@
 | P2-27 | LSA 无时间戳/过期字段，30s 后可重放复活 | T-2 | **已修（seq floor）**：controller model 与 member link-state 都保留每 origin 最高 seq，过期后旧 seq 不再复活；未新增时间戳字段 |
 | P2-28 | 全量 LSA snapshot 先写后 spawn reader，可能流控死锁 | T-3 | **已修**：先启动 reader，再逐帧写 snapshot |
 | P2-29 | link-state reader 出错静默，坏帧后单向失联 | T-4 | **已修**：read/accept/pong 错误记录并 close_link/on_down |
-| P2-30 | 双 relay 快速清理依赖 `routing.link_state=true` | T-5 | 开放 |
+| P2-30 | 双 relay 快速清理依赖 `routing.link_state=true` | T-5 | **部分**：新增 1s relay TCP 健康探测、健康候选轮换和 dual relay 首选钉扎；快速清理仍走现有 close/reconnect |
 | P2-31 | send 不尝试更大 MTU 的 standby link | T-6 | 开放 |
 | P2-32 | accept loop 串行握手/认证，可被慢连接 HOL 阻塞 | T-9 | **已修**：每个 inbound 握手/认证独立 task，accept loop 不再等待 |
 | P2-33 | blocked 检查 TOCTOU（认证后/insert 前不复检） | T-10 | **已修**：insert_conn 在连接锁内复检 blocked；close_peer 改为先清 link、再置 tombstone、再清一次，避免锁序死锁 |
@@ -130,10 +130,10 @@
 | P2-50 | peer MTU 语义混用（max_datagram vs path MTU） | D-11 | **已修**：`effective_mtu` 与 `path_mtu` 统一按 `max_datagram - HEADER_LEN`；文档标明 PeerState.mtu 是 QUIC application datagram |
 | P2-51 | ICMP PTB 对全部 ICMP 不回，`is_icmp_error` 固定偏移 | D-12 | **已修**：按 IPv4 IHL/IPv6 扩展头定位 ICMP；只抑制 ICMP error，Echo 可收 PTB |
 | P2-52 | `effective_mtu` 32B 余量与 `path_mtu` 不一致 | D-13 | **已修**：去掉额外 32B，统一 mesh header 开销 |
-| P2-53 | 路由回收只在 Drop；macOS 安装失败无日志 | D-14 | 开放 |
+| P2-53 | 路由回收只在 Drop；macOS 安装失败无日志 | D-14 | **已修**：路由 journal + 启动 orphan 清理覆盖 SIGKILL；macOS add/delete 失败会 warn |
 | P2-54 | 逐前缀 fork `ip route`，30s 全量重算 | D-15 | 开放 |
-| P2-55 | 替换外部路由后不恢复原路由 | D-16 | 开放 |
-| P2-56 | 路由 owner 用字符串子串匹配 | D-17 | 开放 |
+| P2-55 | 替换外部路由后不恢复原路由 | D-16 | **已修**：替换前捕获 `ip route show` 原始行并写 journal，正常移除/下次启动恢复 |
+| P2-56 | 路由 owner 用字符串子串匹配 | D-17 | **已修**：`dev`/`proto` 按 whitespace token 精确匹配；单测覆盖 `stellaris0x`/`proto 2400` |
 | P2-57 | peer 掉线不撤路由（FIB 已过滤，路由仍保留） | D-18 | 部分（P1-20） |
 | P2-58 | 运行期 policy 更新后 per-class caps 仍用启动快照 | D-19 | **已修**：egress worker 每次入队读取当前 Policy 的 class caps |
 | P2-59 | QoS 分类依赖端口，非首片 DSCP 不一致 | D-20 | **已修**：首片 class 写入 fragment cache，后续无端口分片复用同一 class |
@@ -152,20 +152,20 @@
 
 | ID | 问题 | 来源 | 状态 |
 |---|---|---|---|
-| P2-70 | `test-netns-pmtud-blackhole.sh` 零断言，硬编码已释放主机 | E-A1 | 开放 |
+| P2-70 | `test-netns-pmtud-blackhole.sh` 零断言，硬编码已释放主机 | E-A1 | **部分**：强制 `HOST`，校验 baseline >1MB、最终 TOTAL、恢复 HTTP；仍依赖已有 a/r2/b netns 拓扑 |
 | P2-71 | `test-raft-persistence.sh` 只打印不断言 | E-A2 | 已修（上一轮） |
-| P2-72 | `test-real-dualnic-multipath.sh` RTT/丢包不切换无断言，SKIP 仍 OK | E-A3 | 开放 |
-| P2-73 | `test-real-wan-loss-ha.sh` 无 set -e/pipefail，未验证丢包注入 | E-A4 | 开放 |
-| P2-74 | `test-linux-netns-ipv6.sh` 三处 `ping || true` | E-A5 | 开放 |
+| P2-72 | `test-real-dualnic-multipath.sh` RTT/丢包不切换无断言，SKIP 仍 OK | E-A3 | **已修（断言）**：延迟/丢包后必须切换，否则 FAIL；非目标路径明确 exit 2 |
+| P2-73 | `test-real-wan-loss-ha.sh` 无 set -e/pipefail，未验证丢包注入 | E-A4 | **已修**：`set -euo pipefail`，检查 `tc qdisc` netem 存在且 ping 实际丢包 |
+| P2-74 | `test-linux-netns-ipv6.sh` 三处 `ping || true` | E-A5 | **已修**：三处改为 0% loss 断言，失败即退出 |
 | P2-75 | CI debug 构建 vs release 路径、TLS/Docker 路径错配 | E-A6 | 已修（上一轮） |
-| P2-76 | 3host HA 只从 leader 断言，无逐副本校验；mTLS 无负向 | E-B | 开放 |
-| P2-77 | `test-real-iroh-raft.sh` member 进程不在 PIDS，失败泄漏 | E-B | 开放 |
-| P2-78 | `test-real-static-mesh.sh` rogue 断言死代码/无第 3 项验证 | E-B | 开放（部分与 P1-28 相关） |
-| P2-79 | `test-real-ipam.sh` 假定分配顺序 | E-B | 开放 |
-| P2-80 | 多个脚本 `ping -c 2` 只看退出码，非 0% loss 断言 | E-B | 开放 |
+| P2-76 | 3host HA 只从 leader 断言，无逐副本校验；mTLS 无负向 | E-B | **已修**：写入/故障后逐副本 snapshot 校验；Raft 端口无 client cert 必须握手失败 |
+| P2-77 | `test-real-iroh-raft.sh` member 进程不在 PIDS，失败泄漏 | E-B | **已修**：cleanup 杀 `AGENT_PID`；follower 拒绝日志缺失即失败 |
+| P2-78 | `test-real-static-mesh.sh` rogue 断言死代码/无第 3 项验证 | E-B | **已修**：删除死断言，ping 断言 0% loss |
+| P2-79 | `test-real-ipam.sh` 假定分配顺序 | E-B | **已修**：从 credential 收集地址并断言唯一/在 CIDR 内；ping/restart/reassign/revoke 全用实际地址 |
+| P2-80 | 多个脚本 `ping -c 2` 只看退出码，非 0% loss 断言 | E-B | **已修**：3host overlay/IPv6/static/HA 关键 ping 断言 0% loss |
 | P2-81 | PMTUD 三个脚本拓扑不可复现/`-M dont` 语义误读 | E-A/E-C | 开放（`-M dont` 已复核为“不置 DF”，不是 bug） |
 | P2-82 | 脚本端口/目录冲突（5801/5900/47001/opt 路径） | E-C | 开放 |
-| P2-83 | 3host overlay/IPv6 不做 loss/path/connected 断言 | E-B | 开放 |
+| P2-83 | 3host overlay/IPv6 不做 loss/path/connected 断言 | E-B | **已修**：每台断言 peers 全部 connected 且有 path，ping 0% loss |
 | P2-84 | legacy `raft-log.json` 迁移无 marker：崩溃后可能只读新目录、丢失 vote/committed | R-7 | **不适用（已删除）**：只支持全新部署；移除 legacy `raft-log.json` 迁移代码及测试，新 state_dir 直接使用分段日志 |
 
 > 说明：`-M dont` 在 iputils 里是“不设置 DF”，因此原脚本的 2000B ping 确实会
@@ -196,7 +196,7 @@
 
 | 测试 | 结果 |
 |---|---|
-| `cargo test --workspace` | 239 local / 240 Linux passed / 0 failed / 2 ignored（本批 e2e 另计） |
+| `cargo test --workspace` | 243 local passed / 0 failed / 2 ignored（Linux release 专项另计；debug 全量因 10.42 磁盘满未完成） |
 | 3 机 controller HA + mTLS + failover | **通过**（leader 1→2，snapshot/failover 正常；test-real-3host-ha.sh） |
 | 3 机 IPv4 TUN overlay | **通过**（3/3、1000B/2000B 各 3/3，0% loss） |
 | 3 机 IPv6 TUN overlay | **通过**（1200B 3/3，0% loss） |
@@ -230,7 +230,12 @@
 | P2-23 raft_bind/TLS | **通过**：raft_dir 无 raft_bind 启动失败；client cert 单独配置被 config 拒绝 |
 | P2-16 IPAM 不变量 | **单测 + 409**：release 被拒、force delete member pool 被拒 |
 | P2-06/36/47 | **通过**：撤销清理单测路径、inbound registry、ACL reject 完整重组包 |
-| 10.0.10.42 额外验证 | **通过**：Ubuntu 22.04/glibc 2.35 本机构建后，netns UDP discovery + application reassembly |
+| P2-85 routes/policy 原子持久化 | **已修**：`write_atomic`（临时文件+fsync+rename）；routes/policy 不再可能留下截断 JSON |
+| P2-86 relay Phase 1 | **已修（基础）**：1s TCP 健康探测（3 次失败 down）、健康候选轮换、dual relay 首选钉扎、`/v1/status.relays` + relay metrics；真 multipath 仍未做 |
+| OS 路由接管 | **通过**：`test-linux-route-takeover.sh`（10.42）foreign route 捕获/journal、kill -9 后恢复原 gateway、orphan proto-240 清理 |
+| Relay Phase 1 | **通过**：10.42 release `transport::tests`（dual relay failover、relay probe、候选健康）；本机 1pps 假 relay 标 down 后 `/v1/status.relays=false`、metrics 增长 |
+| 原子持久化 | **通过（单测）**：routes/policy 临时文件 + fsync + rename，无 `.tmp` 残留 |
+| 10.0.10.42 额外验证 | **通过**：Ubuntu 22.04/glibc 2.35 本机构建后，netns QoS/drain/route takeover/IPv6；relay 专项 release tests |
 | MTU/PTB 批次 | **通过**：IPv6/1280 underlay TCP 1MiB；3host overlay 2000B 分片 ping 0% loss；reassembly 双向 |
 | QoS/指标批次 | **通过**：`test-netns-qos-runtime.sh`：1pps 限速→1 包、runtime PUT 后 5/5、方向 bucket 独立、`qos_class_limited` 计数；单测覆盖分片 class/超大 burst |
 | Drain grace e2e | **通过**：`test-controller-drain-grace.sh` grace=2s 时路由保留 2s 后删除 |
