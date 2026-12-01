@@ -578,11 +578,17 @@ pub fn clamp_tcp_mss(packet: &mut [u8], mtu: u16) -> bool {
             clamp_tcp(packet, ihl, max, true)
         }
         Some(6) if packet.len() >= 60 => {
-            if packet[6] != 6 {
+            // Follow IPv6 extension headers to the TCP header. The old check
+            // only accepted a bare IPv6 header and silently skipped MSS
+            // clamping for packets carrying Hop-by-Hop/Destination options.
+            let Some((6, offset)) = transport_offset(packet) else {
+                return false;
+            };
+            if packet.len() < offset + 20 {
                 return false;
             }
             let max = mtu.saturating_sub(60);
-            clamp_tcp(packet, 40, max, false)
+            clamp_tcp(packet, offset, max, false)
         }
         _ => false,
     }
@@ -1213,6 +1219,21 @@ mod tests {
         assert!(clamp_tcp_mss(&mut p, 1200));
         assert_eq!(u16::from_be_bytes([p[62], p[63]]), 1140);
     }
+    #[test]
+    fn clamps_ipv6_tcp_mss_after_extension_headers() {
+        let mut packet = vec![0u8; 40 + 8 + 24];
+        packet[0] = 0x60;
+        packet[6] = 0; // Hop-by-Hop
+        packet[40] = 6; // TCP
+        packet[41] = 0; // 8-byte extension header
+        packet[48 + 12] = 6 << 4;
+        packet[68] = 2;
+        packet[69] = 4;
+        packet[70..72].copy_from_slice(&1460u16.to_be_bytes());
+        assert!(clamp_tcp_mss(&mut packet, 1200));
+        assert_eq!(u16::from_be_bytes([packet[70], packet[71]]), 1140);
+    }
+
     #[test]
     fn parses_ipv4_fragment_offsets() {
         let mut p = vec![0u8; 40];
