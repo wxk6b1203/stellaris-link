@@ -670,6 +670,8 @@ examples/               # 示例 TOML
 | [OPENRAFT-HA.md](OPENRAFT-HA.md) | openraft controller HA 设计与实现记录 |
 | [examples/policy.toml](examples/policy.toml) | ACL/QoS 配置示例 |
 | [examples/offline-node.toml](examples/offline-node.toml) | 离线凭据成员配置示例 |
+| [scripts/test-real-multicast.sh](scripts/test-real-multicast.sh) | 真实多主机广播/组播、IGMP/MLD 同步、IPv6、限速/ACL 测试（需 4 台互通的 Linux 主机） |
+| [scripts/mcast_client.py](scripts/mcast_client.py) | 上述测试的收发/状态/ACL 辅助脚本 |
 | [scripts/demo-linkstate.sh](scripts/demo-linkstate.sh) | controller-mediated link-state 演示 |
 | [scripts/demo-distributed-linkstate.sh](scripts/demo-distributed-linkstate.sh) | 分布式 LSA/SPF 演示 |
 | [stellaris-linking-routing-design.md](stellaris-linking-routing-design.md) | 路由/低功耗设计背景 |

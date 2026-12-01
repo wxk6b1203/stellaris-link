@@ -858,3 +858,39 @@ static 模式 + `routing.link_state = true`，TUN L3 overlay `10.111.0.0/16`。
 `cargo test --workspace` 283 passed / 0 failed / 2 ignored。
 
 实施评审、与设计的偏差、IPv6 MTU/link-local 限制见 [MULTICAST.md](MULTICAST.md) §19。
+
+---
+
+## 12. 2026-12-02 真实多地域云主机（广播/组播 + 异构网络）
+
+临时测试机（当日 03:00 到期）：
+
+- 深圳 VPC `10.0.0.0/24`：公网入口 `120.77.233.189`（内网 .88/.89，双网卡），
+  `10.0.0.90`、`.91`、`.92`、`.93`（2 vCPU，Ubuntu 6.8，内核自带 TUN）。
+- 乌兰察布 VPC `172.16.128.0/24`：公网入口 `8.130.12.189`（内网 .171/.172，双网卡），
+  `172.16.128.173`、`.174`（2 vCPU，Ubuntu 6.8）。
+- 安全组开放 TCP/UDP `5669-6000`；所有节点 root SSH。
+- 二进制：`stellaris-agent`/`stellaris-controller` Linux x86_64，sha256
+  `d8586369cd748d22788d07575692544d8fa82e7f9315cbd0c1818f81abf35637`（agent）。
+
+| 用例 | 结果 |
+|---|---|
+| 深圳 4 节点 VPC（.90/.91/.92/.93）广播/组播，`scripts/test-real-multicast.sh` | ✅ 全绿（15 个断言） |
+| 4 节点：2000B 广播经 TUN 分片、agent 重组、接收端 UDP 收到完整 2000B | ✅ |
+| 4 节点：H4 TUN MTU=1200（IPv6 不可用），其余 1280；IPv4 广播/组播/限速/max_fanout | ✅ |
+| 深圳 .90 ↔ 乌兰察布 .173 公网直连 overlay | 54 ms RTT，MTU 1414，2000B 分片 ping 0% loss |
+| 跨地域直连广播/组播/IPv6 `ff02::fb`（2 节点） | ✅ |
+| 强制 iroh relay（Sh 阻断 5906/5907 直连），`relay_recipients=false` | 广播 0 份，`mcast_no_recipients` +1 |
+| 同上，`relay_recipients=true` | 广播 1 份；`/v1/peers` path=relay，RTT 478ms，MTU 1162 |
+| 深圳 3 节点 IPv6 overlay（`fd00:251::/64`，TUN MTU 1398） | ✅ 双向 ping6 |
+| 单 controller（.90）+ 两个 member（.91/.92）controller 模式 | ✅ 广播、组播、`/v1/snapshot` MemberView `mcast` 同步 |
+| 单播 TCP/ping、direct 路径回归 | ✅ |
+| IGMP querier 刷新：join 后 5s/38s 组仍在（>30s 老化期），socket close 后 leave 立即消失 | ✅ |
+
+**发现**：控制器模式测试最初在组播接收 socket 退出后立即查 snapshot，看到空 `mcast`；
+这是接收进程发送 IGMP leave 后的正确结果，不是同步 bug。把 snapshot 断言移到接收
+socket 仍 join 时后稳定通过；同时用 `/v1/model`、`/v1/snapshot`、`/v1/manifest` 连续
+8 次采样确认三者一致。
+
+**结论**：真实 VPC、跨地域公网、N0 relay、IPv6、controller 模式和 MTU 异构路径下，
+广播/组播复制、IGMP/MLD 侦听与 LSA 同步均工作。

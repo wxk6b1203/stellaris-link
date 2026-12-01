@@ -483,6 +483,19 @@ Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
   `test-netns-ipv6-mtu1280.sh`、`test-linux-netns-ipv6.sh` 全部通过；
 - 独立内核探针确认 IGMPv3/MLDv2 报告格式、`0.0.0.0` 查询触发重报、TUN 广播/组播投递。
 
+真实多地域云主机（2026-12-02，临时机，结果详见 [TEST-RESULTS.md](TEST-RESULTS.md) §12）：
+
+- 深圳 VPC 4 节点 `scripts/test-real-multicast.sh` 全绿，含 2000B 分片广播、H4
+  TUN MTU=1200（无 IPv6）与其余 1280 的异构路径、`max_fanout=2`、`snooping=false`；
+- 深圳 ↔ 乌兰察布公网直连：54 ms RTT、MTU 1414，跨地域广播/组播/IPv6 组播通过；
+- 强制 iroh relay（阻断直连端口）：`relay_recipients=false` 时广播 0 份且
+  `mcast_no_recipients` 增长；改为 `true` 后经 relay 收到 1 份（RTT 478ms、MTU 1162）；
+- 3 节点 IPv6 overlay（fd00:251::/64、TUN 1398）通过；
+- 单 controller + 2 member 的 controller 模式：广播、组播、`/v1/snapshot` 的
+  `MemberView.mcast` 均同步；接收 socket 退出后 snapshot 清空是正确的 IGMP leave 行为；
+- IGMP querier 刷新：join 后 38s（超过 30s 老化期）本机表仍在，关闭 socket 后
+  leave 立即清除，证明 `0.0.0.0` 查询确实让内核重报了组关系。
+
 ### 19.5 剩余限制
 
 - 只有直连 peer 能收到复制；中转节点不二次复制。
