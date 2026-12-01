@@ -894,3 +894,10 @@ socket 仍 join 时后稳定通过；同时用 `/v1/model`、`/v1/snapshot`、`/
 
 **结论**：真实 VPC、跨地域公网、N0 relay、IPv6、controller 模式和 MTU 异构路径下，
 广播/组播复制、IGMP/MLD 侦听与 LSA 同步均工作。
+
+**附带发现（非本次改动）**：在 2 vCPU 的临时机上也尝试了 3 controller Raft HA。
+leader 选举、Raft mTLS 和 bootstrap 成功；但现有 `test-real-3host-ha.sh` 要求从每个
+follower 的 `/v1/snapshot` 直接读到数据，而当前代码在 follower 上返回
+`503 raft linearizable read failed: has to forward request to Some(leader)`。这是既有的
+controller follower 读/转发语义，与广播/组播改动无关；本次 controller 模式测试使用
+leader（单 controller），全部通过。

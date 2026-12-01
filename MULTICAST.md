@@ -491,6 +491,7 @@ Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
 - 强制 iroh relay（阻断直连端口）：`relay_recipients=false` 时广播 0 份且
   `mcast_no_recipients` 增长；改为 `true` 后经 relay 收到 1 份（RTT 478ms、MTU 1162）；
 - 3 节点 IPv6 overlay（fd00:251::/64、TUN 1398）通过；
+- 跨地域 IPv6 overlay（fd00:165::/64）+ IPv6 `ff02::fb` 组播通过；
 - 单 controller + 2 member 的 controller 模式：广播、组播、`/v1/snapshot` 的
   `MemberView.mcast` 均同步；接收 socket 退出后 snapshot 清空是正确的 IGMP leave 行为；
 - IGMP querier 刷新：join 后 38s（超过 30s 老化期）本机表仍在，关闭 socket 后
