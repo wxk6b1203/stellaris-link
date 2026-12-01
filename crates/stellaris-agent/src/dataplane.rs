@@ -2647,7 +2647,7 @@ overlay_ip = "10.7.0.2"
             RouteState::Foreign
         );
         assert!(route_field_is(&ours, "dev", "stellaris0"));
-        assert!(!route_field_is(&longer_dev, "proto", ROUTE_PROTO));
+        assert!(!route_field_is(&longer_dev, "dev", "stellaris0"));
     }
 
     #[test]

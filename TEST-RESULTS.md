@@ -855,7 +855,7 @@ static 模式 + `routing.link_state = true`，TUN L3 overlay `10.111.0.0/16`。
 `test-linux-netns-ipv6.sh`、`test-linux-netns-3node.sh` 全部通过。
 
 本机：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
-`cargo test --workspace` 284 passed / 0 failed / 2 ignored。
+`cargo test --workspace` 284 macOS / 285 Linux passed / 0 failed / 2 ignored。
 
 实施评审、与设计的偏差、IPv6 MTU/link-local 限制见 [MULTICAST.md](MULTICAST.md) §19。
 
@@ -913,11 +913,12 @@ HA、leader kill、新 leader 选举和 surviving replica snapshot 全部通过�
 |---|---|---|
 | 9 个测试脚本提交时缺少可执行位 | CI 直接 `./scripts/...` 报 `Permission denied` | `chmod +x` 全部 `scripts/*.sh`；完整 CI Linux 套件通过 |
 | follower 的 `/v1/snapshot`、`/v1/model` 返回 503 “forward to leader” | HA/bootstrap/state 测试把 follower 当 leader 读，误报失败；设计中的 follower read 是 opt-in 但未实现 | 新增 `allow_stale=true` 查询参数（默认仍是 leader ReadIndex）；HA、bootstrap、state-ha、raft-3node 测试改为显式 opt-in；3 controller HA + leader kill + 新 leader 验证通过 |
-| `clamp_tcp_mss` 只认裸 IPv6 头 | 带 Hop-by-Hop/Destination Options 的 IPv6 TCP 不做 MSS clamp，可能超过 path MTU | 用 `transport_offset` 定位 TCP 头并新增单测；workspace 测试 284 passed |
+| `clamp_tcp_mss` 只认裸 IPv6 头 | 带 Hop-by-Hop/Destination Options 的 IPv6 TCP 不做 MSS clamp，可能超过 path MTU | 用 `transport_offset` 定位 TCP 头并新增单测；workspace 测试 284 macOS / 285 Linux passed |
 | `test-linux-netns-3node-controller.sh` 的 `echo ===$f` | shellcheck `-S error` 报 SC2284 | 加引号，`shellcheck -S error scripts/*.sh` 全部通过 |
 | Raft TLS 3 节点测试在 seed 复制前就发 LSA | 偶发 403，误报 | leader 后等待 member 出现在 model 中再发 LSA；`test-controller-raft-tls-3node.sh` 通过 |
 | Raft 重启测试用默认线性化读查 follower | 重启后的旧 leader 跟随者读 503，误报 seq=0 | 使用 `allow_stale=true`；`test-controller-raft-3node.sh` 的 crash recovery 通过 |
 | `test-raft-persistence.sh` 使用 `raft_bind = 127.0.0.1:0` | 当前校验要求 Raft peer 固定端口，测试无法启动 | 改为固定端口；5100 LSA 导入 31.7s、重启 0.17s、5100 条恢复通过 |
+| `dataplane::tests::route_ownership_is_parsed_from_ip_output` 在 Linux 上失败 | macOS 跳过 Linux-only 测试；CI Linux 会红。断言误把 `proto 240` 当成 `dev` 不匹配 | 改为断言 `dev stellaris0x` 不匹配 `stellaris0`；Linux `cargo test` 215 passed |
 
 完整 Linux CI 套件（TLS、ACK、审批、failover、bootstrap、quorum、membership、netns TUN/ACL/重组/3 节点 controller/IPv6 MTU/QoS/route takeover/drain/multicast）在本轮修复后全部通过。另有
 `test-controller-state-ha.sh`、`test-controller-raft-3node.sh`、

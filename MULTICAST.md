@@ -467,7 +467,7 @@ MeshHeader 长度。先在 `10.0.10.42`（Linux 5.15 x86_64）用独立 netns/TU
 
 - `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`
   通过；
-- `cargo test --workspace`：**284 passed, 0 failed, 2 ignored**（含新增 wire/dataplane/
+- `cargo test --workspace`：**284 macOS / 285 Linux passed, 0 failed, 2 ignored**（含新增 wire/dataplane/
   multicast/peers/LSA/controller/config/API 测试）。
 
 Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
