@@ -24,6 +24,23 @@ pub struct Stats {
     pub relay_down_events: AtomicU64,
     pub relay_connect_failures: AtomicU64,
     pub route_persist_failures: AtomicU64,
+    /// Locally originated packets replicated to at least one peer.
+    pub mcast_replicated: AtomicU64,
+    /// Copies actually handed to the transport.
+    pub mcast_copies: AtomicU64,
+    /// Inner IP bytes across copies actually sent (one increment per copy).
+    pub mcast_bytes: AtomicU64,
+    /// Replicated/broadcast packets delivered to the local TUN.
+    pub mcast_delivered: AtomicU64,
+    pub mcast_local_limited: AtomicU64,
+    pub mcast_peer_limited: AtomicU64,
+    pub mcast_fanout_capped: AtomicU64,
+    pub mcast_skipped_control: AtomicU64,
+    pub mcast_malformed_control: AtomicU64,
+    pub mcast_skipped_scope: AtomicU64,
+    pub mcast_no_recipients: AtomicU64,
+    /// A frame carried FLAG_REPLICATED but had a unicast destination.
+    pub mcast_bad_destination: AtomicU64,
     /// Per-QoS-class rate-limit drops (class index in the policy file).
     pub qos_class_limited: [AtomicU64; 64],
 }
@@ -52,6 +69,18 @@ impl Default for Stats {
             relay_down_events: AtomicU64::new(0),
             relay_connect_failures: AtomicU64::new(0),
             route_persist_failures: AtomicU64::new(0),
+            mcast_replicated: AtomicU64::new(0),
+            mcast_copies: AtomicU64::new(0),
+            mcast_bytes: AtomicU64::new(0),
+            mcast_delivered: AtomicU64::new(0),
+            mcast_local_limited: AtomicU64::new(0),
+            mcast_peer_limited: AtomicU64::new(0),
+            mcast_fanout_capped: AtomicU64::new(0),
+            mcast_skipped_control: AtomicU64::new(0),
+            mcast_malformed_control: AtomicU64::new(0),
+            mcast_skipped_scope: AtomicU64::new(0),
+            mcast_no_recipients: AtomicU64::new(0),
+            mcast_bad_destination: AtomicU64::new(0),
             qos_class_limited: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -102,6 +131,18 @@ impl Stats {
             "relay_down_events": self.relay_down_events.load(Ordering::Relaxed),
             "relay_connect_failures": self.relay_connect_failures.load(Ordering::Relaxed),
             "route_persist_failures": self.route_persist_failures.load(Ordering::Relaxed),
+            "mcast_replicated": self.mcast_replicated.load(Ordering::Relaxed),
+            "mcast_copies": self.mcast_copies.load(Ordering::Relaxed),
+            "mcast_bytes": self.mcast_bytes.load(Ordering::Relaxed),
+            "mcast_delivered": self.mcast_delivered.load(Ordering::Relaxed),
+            "mcast_local_limited": self.mcast_local_limited.load(Ordering::Relaxed),
+            "mcast_peer_limited": self.mcast_peer_limited.load(Ordering::Relaxed),
+            "mcast_fanout_capped": self.mcast_fanout_capped.load(Ordering::Relaxed),
+            "mcast_skipped_control": self.mcast_skipped_control.load(Ordering::Relaxed),
+            "mcast_malformed_control": self.mcast_malformed_control.load(Ordering::Relaxed),
+            "mcast_skipped_scope": self.mcast_skipped_scope.load(Ordering::Relaxed),
+            "mcast_no_recipients": self.mcast_no_recipients.load(Ordering::Relaxed),
+            "mcast_bad_destination": self.mcast_bad_destination.load(Ordering::Relaxed),
             "qos_class_limited": per_class,
         })
     }

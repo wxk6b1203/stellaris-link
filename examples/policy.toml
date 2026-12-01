@@ -35,3 +35,28 @@ priority = 100
 dscp = 46
 protocol = 17
 dst_port = 443
+
+# L3 broadcast/multicast replication. Empty [multicast] means enabled with
+# conservative defaults; disable it to restore drop-on-no-route behaviour.
+[multicast]
+enabled = true
+snooping = true
+max_fanout = 0
+relay_recipients = true
+local_rate_pps = 500
+local_rate_bps = 4000000
+peer_rate_pps = 500
+peer_rate_bps = 4000000
+querier = true
+query_interval_secs = 125
+max_groups = 64
+
+# Optional QoS class for replicated traffic. The class is evaluated once per
+# source packet, not once per copy.
+[[qos.classes]]
+name = "multicast"
+priority = -5
+dscp = 0
+dst = "224.0.0.0/4"
+rate_pps = 200
+burst = 400

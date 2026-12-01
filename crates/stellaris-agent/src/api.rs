@@ -234,8 +234,49 @@ async fn status(
             "enabled": state.config.dataplane.enabled,
             "tun_name": state.config.dataplane.tun_name,
             "mtu": state.config.dataplane.mtu,
-        }
+        },
+        "multicast": multicast_status(&state),
     })))
+}
+
+fn multicast_status(state: &AgentState) -> Value {
+    let config = &state.config.multicast;
+    let remote: serde_json::Map<String, Value> = state
+        .multicast
+        .remote_groups()
+        .into_iter()
+        .map(|(group, nodes)| {
+            (
+                group.to_string(),
+                Value::Array(
+                    nodes
+                        .iter()
+                        .map(|node| Value::String(node.to_string()))
+                        .collect(),
+                ),
+            )
+        })
+        .collect();
+    json!({
+        "enabled": config.enabled,
+        "snooping": config.snooping,
+        "max_fanout": config.max_fanout,
+        "relay_recipients": config.relay_recipients,
+        "local_rate_pps": config.local_rate_pps,
+        "local_rate_bps": config.local_rate_bps,
+        "peer_rate_pps": config.peer_rate_pps,
+        "peer_rate_bps": config.peer_rate_bps,
+        "querier": config.querier,
+        "query_interval_secs": config.query_interval_secs,
+        "max_groups": config.max_groups,
+        "local_groups": state
+            .multicast
+            .local_groups()
+            .into_iter()
+            .map(|group| group.to_string())
+            .collect::<Vec<_>>(),
+        "remote": remote,
+    })
 }
 
 async fn metrics(
@@ -306,11 +347,47 @@ stellaris_reassembly_entries {}\n",
         )
     };
     let body = format!(
-        "{body}# TYPE stellaris_relay_total gauge\nstellaris_relay_total {relay_total}\n# TYPE stellaris_relay_down gauge\nstellaris_relay_down {relay_down}\n# TYPE stellaris_relay_probe_failures_total counter\nstellaris_relay_probe_failures_total {}\n# TYPE stellaris_relay_down_events_total counter\nstellaris_relay_down_events_total {}\n# TYPE stellaris_relay_connect_failures_total counter\nstellaris_relay_connect_failures_total {}\n# TYPE stellaris_route_persist_failures_total counter\nstellaris_route_persist_failures_total {}\n",
+        "{body}# TYPE stellaris_relay_total gauge\nstellaris_relay_total {relay_total}\n# TYPE stellaris_relay_down gauge\nstellaris_relay_down {relay_down}\n# TYPE stellaris_relay_probe_failures_total counter\nstellaris_relay_probe_failures_total {}\n# TYPE stellaris_relay_down_events_total counter\nstellaris_relay_down_events_total {}\n# TYPE stellaris_relay_connect_failures_total counter\nstellaris_relay_connect_failures_total {}\n# TYPE stellaris_route_persist_failures_total counter\nstellaris_route_persist_failures_total {}\n\
+# TYPE stellaris_mcast_replicated_total counter\n\
+stellaris_mcast_replicated_total {}\n\
+# TYPE stellaris_mcast_copies_total counter\n\
+stellaris_mcast_copies_total {}\n\
+# TYPE stellaris_mcast_bytes_total counter\n\
+stellaris_mcast_bytes_total {}\n\
+# TYPE stellaris_mcast_delivered_total counter\n\
+stellaris_mcast_delivered_total {}\n\
+# TYPE stellaris_mcast_local_limited_total counter\n\
+stellaris_mcast_local_limited_total {}\n\
+# TYPE stellaris_mcast_peer_limited_total counter\n\
+stellaris_mcast_peer_limited_total {}\n\
+# TYPE stellaris_mcast_fanout_capped_total counter\n\
+stellaris_mcast_fanout_capped_total {}\n\
+# TYPE stellaris_mcast_skipped_control_total counter\n\
+stellaris_mcast_skipped_control_total {}\n\
+# TYPE stellaris_mcast_malformed_control_total counter\n\
+stellaris_mcast_malformed_control_total {}\n\
+# TYPE stellaris_mcast_skipped_scope_total counter\n\
+stellaris_mcast_skipped_scope_total {}\n\
+# TYPE stellaris_mcast_no_recipients_total counter\n\
+stellaris_mcast_no_recipients_total {}\n\
+# TYPE stellaris_mcast_bad_destination_total counter\n\
+stellaris_mcast_bad_destination_total {}\n",
         load(&stats.relay_probe_failures),
         load(&stats.relay_down_events),
         load(&stats.relay_connect_failures),
         load(&stats.route_persist_failures),
+        load(&stats.mcast_replicated),
+        load(&stats.mcast_copies),
+        load(&stats.mcast_bytes),
+        load(&stats.mcast_delivered),
+        load(&stats.mcast_local_limited),
+        load(&stats.mcast_peer_limited),
+        load(&stats.mcast_fanout_capped),
+        load(&stats.mcast_skipped_control),
+        load(&stats.mcast_malformed_control),
+        load(&stats.mcast_skipped_scope),
+        load(&stats.mcast_no_recipients),
+        load(&stats.mcast_bad_destination),
     );
     let (route_rebuilds, route_last_rebuild_micros) = state.routes.rebuild_metrics();
     let body = format!(
@@ -733,6 +810,14 @@ previous_tokens = ["old"]
         assert_eq!(response.status(), StatusCode::OK);
         let json = body_json(response).await;
         assert_eq!(json["network_name"], "demo");
+        assert_eq!(json["multicast"]["enabled"], true);
+        assert_eq!(json["multicast"]["snooping"], true);
+        assert!(
+            json["multicast"]["local_groups"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -907,6 +992,8 @@ overlay_ip = "10.7.0.2"
         assert!(text.contains("stellaris_acl_rejected_total"));
         assert!(text.contains("stellaris_frag_reassembled_total"));
         assert!(text.contains("stellaris_reassembly_entries"));
+        assert!(text.contains("stellaris_mcast_replicated_total"));
+        assert!(text.contains("stellaris_mcast_delivered_total"));
     }
 
     #[tokio::test]

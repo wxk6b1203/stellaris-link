@@ -1,6 +1,6 @@
 # 广播/组播复制设计（L3）
 
-> 状态：**设计文档，未实施**（2026-12-01）。
+> 状态：**已实施并在 Linux 三节点 netns 验证**（2026-12-01；实施评审见 §19）。
 > 关联：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[ADVANCED-ROUTING.md](ADVANCED-ROUTING.md)、[MULTI-NETWORK.md](MULTI-NETWORK.md)、[examples/policy.toml](examples/policy.toml)
 
 ## 0. 背景
@@ -377,6 +377,13 @@ A 的应用发往 239.1.1.1 → A agent：ACL / QoS / 本地限速 → recipient
 - **只有直连 peer 能收到。** 中转节点后面的成员收不到复制。iroh 目前是全互联，所以影响小。
 - **应用不一定从 overlay 网卡发广播/组播。** 没绑定网卡的 socket 发 255.255.255.255 走默认路由网卡，发组播走组播路由，默认都不经过 TUN。mDNS 这类按网卡开 socket 的程序没问题；只发一次广播的游戏进不了 overlay。缓解办法是把 overlay 设成默认路由（`dataplane.allow_default_route` 加 exit node）。
 - **IPv6 组关系不老化**，见 §8.3。
+- **IPv6 组播要求 TUN MTU ≥ 1280。** Linux 在 MTU < 1280 时会移除接口的 IPv6 状态；
+  本实现的 TUN 初始 MTU 可能是 1200（未知 underlay path MTU），因此 IPv4 overlay 上
+  的 IPv6 组播要等 path-MTU 提升到 1280 后才可用。underlay 实际只有 1200 字节时 IPv6
+  组播不可用，仅 IPv4 广播/组播工作。见 §19.2。
+- **`ping6 ff02::1` 收不到单播应答。** 应答目的地址是发送方的 `fe80::`，overlay 没有
+  NDP/链路本地单播路由；mDNS 这类“用组播回复”的协议不受影响。测试已改用 UDP
+  `ff02::fb`。见 §19.2。
 - **relay 路径上的复制会消耗 relay 带宽。** `relay_recipients = false` 可以关掉，代价是那些成员收不到广播。
 - **混版本需要整网升级**，见 §9.4。
 - **带 `peer` 的 ACL 规则对复制流量不生效**，见 §6。
@@ -385,3 +392,110 @@ A 的应用发往 239.1.1.1 → A agent：ACL / QoS / 本地限速 → recipient
 
 **MVP 只动 `wire.rs` 和 `dataplane.rs` 的两个决策函数加一个队列类型，不需要改 wire 格式，也不需要 L2。**
 增强部分（侦听、LSA 同步、peer 限速）只替换“复制给谁”这一步的答案，其余路径不动。建议先落地 MVP 并用 netns 脚本验证，再决定增强的优先级。
+
+## 19. 实施评审与验证（2026-12-01）
+
+### 19.1 可行性结论
+
+**可行，已按本设计的 MVP + 增强完整落地。** 数据面仍是 L3 TUN，不加 L2、不改
+MeshHeader 长度。先在 `10.0.10.42`（Linux 5.15 x86_64）用独立 netns/TUN 探针确认了
+设计依赖的内核行为：
+
+- TUN 设备带 `POINTOPOINT,MULTICAST,NOARP`；应用发往 `255.255.255.255` 和 overlay
+  定向广播的 UDP 包可以被 agent 从 TUN 读出；
+- 写回 TUN 的广播包会被内核投递给绑定了 `0.0.0.0` 的 UDP socket；
+- 应用 join IPv4 组播时内核发出 IGMPv3 报告（到 `224.0.0.22`，带 Router Alert IP
+  option）；IPv6 join 发出 MLDv2 报告（到 `ff02::16`，带 Hop-by-Hop Router Alert）；
+- 写回 TUN 的 IPv4/IPv6 组播包会被已 join 的 socket 收到，DSCP 标记和 TTL 不变；
+- IPv6 链路本地组播的源地址天然是 TUN 的 `fe80::`，不是 overlay 地址。
+
+### 19.2 实施中发现、必须修正的设计点
+
+1. **IPv6 组播依赖 TUN MTU ≥ 1280。** Linux 在接口 MTU < 1280 时会移除该接口的
+   IPv6 状态（`/proc/sys/net/ipv6/conf/<dev>` 消失），`ip -6 addr add` 返回
+   `EINVAL`。本实现初始 TUN MTU 可能是 1200（underlay path MTU 未知），所以增加了
+   `spawn_multicast_link`：等 MTU 提升到 1280 后安装稳定 link-local；MTU 回落时记录
+   并等待恢复。underlay 实际只有 1200 字节的部署没有 IPv6 组播，只有 IPv4。
+2. **IPv6 `fe80::` 源地址必须纳入 anti-spoof。** 设计 §7 原写“反欺骗不用改”，但
+   `ff02::/16` 的源是发送方 TUN 随机生成的 link-local，不在凭据里；按原逻辑会被
+   `spoofed source` 丢弃。实现改为：每个节点安装由 `SHA-256(NodeId)` 派生的稳定
+   `fe80::`，入站复制组播的 link-local 源必须等于该 peer 的派生地址。这样既恢复
+   mDNS，又把源地址绑定到已认证 NodeId。
+3. **IGMP General Query 的源必须是 `0.0.0.0`。** 探针显示内核会忽略“源地址等于本接口
+   地址”的查询，设计里的“源用本节点 overlay IP”无法触发内核重报。改为标准
+   `0.0.0.0 → 224.0.0.1` 后内核会回应所有现有组。
+4. **`ping6 ff02::1` 用例不成立。** 内核会把应答单播回发送方的 `fe80::`，而 overlay
+   没有 link-local 单播路由/NDP，应答到不了。mDNS 这类用组播回复的协议正常。集成测试
+   改用 UDP `ff02::fb`（见 §19.4），并在 §17 记录限制。
+5. **IPv6 扩展头的上层协议解析 bug。** 原 `PacketInfo::parse_v6` 在只有 Hop-by-Hop /
+   Destination Options 时把 `protocol` 报成 0/43/60，导致 MLDv2 报告既不被识别为控制
+   协议、也不被侦听，反而被当成组播数据复制。已修正为取扩展头链的最终 next-header；
+   这同时修正了带扩展头报文的 ACL 五元组匹配。
+6. **分片重组会丢 `FLAG_REPLICATED`。** 重组后的 frame 重新构造 MeshHeader 时必须保留
+   标志，否则大广播分片重组后会被当成单播/中转。已保留。
+7. **`max_fanout` 截断顺序**依赖 `PeerRegistry` 的稳定排序；新增
+   `connected_snapshot()`（直连优先、relay 在后、同路径按 NodeId）并只在连接/路径/MTU
+   变化时重建，避免每个广播包克隆 `PeerRegistry::list()`。
+8. `ff01::/16` 不复制；`ff02::1/2/16`、solicited-node、`224.0.0.1/2/22` 作为隐式组
+   不侦听、不宣告，但按“所有节点”处理。
+
+### 19.3 实际实现
+
+- `MulticastConfig` 默认 `enabled=true`、`snooping=true`、`querier=true`、
+  `max_fanout=0`、`relay_recipients=true`、500 pps/4 Mbps（本机与每 peer）、
+  查询间隔 125s、`max_groups=64`；`query_interval_secs >= 10`、`max_groups > 0`。
+- 出站：`classify()` → ACL(`peer=None`) → QoS（整个源包标记/计数一次）→ 本机令牌桶 →
+  `recipients()` → 单个 `EgressFrame{Next::Many}`；队列按源包占一个槽位，出队时展开为
+  N 次发送。ICMP PTB/admin prohibited 对广播/组播直接返回 `None`。
+- 入站：反欺骗 → 复制包单播目的丢弃 → 每 peer 限速 → ACL(Inbound) → QoS(Inbound) →
+  投递 TUN；不 `too_big`、不 decrement TTL、不 MSS clamp、不进 transit。
+- 侦听：IGMPv2/v1、IGMPv3、MLDv1、MLDv2 记录解析（严格边界检查）；本机表带时间戳，
+  IPv4 在 3×查询间隔后老化，IPv6 不老化；订阅变化立即 bump `watch` 版本。
+- 订阅同步：`Lsa.mcast`（空数组不序列化）、P2P `link_state` 立即发布并在 `publish`
+  应用远端订阅，controller 模式 `MemberView.mcast` + `apply_members` 全量对账；
+  `on_down`/LSA 过期/撤销时清理。
+- IPv6：MTU 达标后安装 `fe80::<SHA-256(NodeId)[..8]>` 稳定 link-local；查询器只对
+  IPv4 注入；`PacketInfo` 扩展头协议修复。
+- 可观测性：`/v1/status.multicast`（配置、本机组、远端组→节点）、`/metrics` 的
+  `stellaris_mcast_*`、`stellaris mcast list`；新增 12 个计数器。
+- 未做 Web UI 小表（设计 §11 标注为可选）；`policy::Bucket` 没有复用，而是在
+  `multicast.rs` 内实现独立 `Limiter`，避免改动 QoS 的每方向桶语义。
+
+### 19.4 验证结果
+
+本机（macOS arm64）：
+
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`
+  通过；
+- `cargo test --workspace`：**283 passed, 0 failed, 2 ignored**（含新增 wire/dataplane/
+  multicast/peers/LSA/controller/config/API 测试）。
+
+Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
+
+- 新增 `scripts/test-netns-multicast.sh` 全绿：IPv4 有限广播/定向广播到 b、c；b 加入
+  `239.130.0.5` 后 a 只发给 b（c 的 `mcast_delivered` 不增长，且 a 的 LSA 在 3s 内
+  学到订阅，证明“变化立即发布”）；未知组回退泛洪；IPv6 `ff02::fb` 只到 b；本机
+  `local_rate_pps=50` 时 200 个广播只送达约 50 个；b 发 200 个广播触发 a 的
+  `mcast_peer_limited`；ACL 拒绝 `224.0.0.0/4` 后 b 收不到且 `acl_denied` 增长；
+  最后单播 ping 回归；
+- 回归：`test-linux-netns-tun.sh`、`test-netns-acl-reject.sh`、
+  `test-netns-qos-runtime.sh`、`test-netns-reassembly.sh`、
+  `test-netns-ipv6-mtu1280.sh`、`test-linux-netns-ipv6.sh` 全部通过；
+- 独立内核探针确认 IGMPv3/MLDv2 报告格式、`0.0.0.0` 查询触发重报、TUN 广播/组播投递。
+
+### 19.5 剩余限制
+
+- 只有直连 peer 能收到复制；中转节点不二次复制。
+- IPv4 overlay + underlay MTU < 1296 时无 IPv6 组播（见 19.2.1）。
+- `ping6 ff02::1` 无应答（见 19.2.4）；mDNS 类组播回复正常。
+- 含非空 `mcast` 的 LSA/manifest 需要整网升级；空订阅与旧格式兼容。
+- 应用不把广播/组播路由到 TUN 时仍然收不到（设计 §17 已记录）。
+- macOS 数据面不支持 IP 组播；相关功能仅 Linux。
+- IPv6 组关系不老化；agent 重启会重建 TUN，应用需要重新 join。
+
+### 19.6 结论
+
+原设计的复制模型（只在本机 TUN 入站复制、从 mesh 收到的只投递、无生成树）成立，
+代码路径与设计基本一一对应；需要修正的是 IPv6 链路本地/MTU、IGMP 查询源和扩展头
+解析这几个“设计假设与 Linux 实际行为不一致”的点。修正后 MVP 与增强功能均已在真实
+Linux 内核上验证。

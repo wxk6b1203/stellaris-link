@@ -829,3 +829,32 @@ peer path MTU: 1414
 - 大规模/长时间 soak、磁盘慢 IO 注入
 - 多 controller 用各自 key 签发凭据的跨地域实测（本地只验证单 controller）
 - static 模式的大规模（>10 节点）与动态增删（当前每个变更都要改配置）
+
+---
+
+## 11. 2026-12-01 L3 广播/组播复制（10.0.10.42）
+
+环境：Ubuntu 5.15 x86_64，3 个 network namespace + Linux bridge（每对节点直连），
+static 模式 + `routing.link_state = true`，TUN L3 overlay `10.111.0.0/16`。
+命令：`sudo BIN=... ./scripts/test-netns-multicast.sh`（连续运行两次均通过）。
+
+| 用例 | 结果 |
+|---|---|
+| a 发 `255.255.255.255:9001` | b、c 各收到 1 份 |
+| a 发 `10.111.255.255:9002`（overlay 定向广播） | b、c 各收到 1 份 |
+| b join `239.130.0.5`，等 3s 后 a 发 5 个 | b 收到 5；c 的 `mcast_delivered` 不增长；a 的 LSA 已学到 b 的订阅 |
+| a 发未知组 `239.200.0.1` | c 的 `mcast_delivered` 增长（回退泛洪） |
+| b join `ff02::fb`，a 用稳定 link-local 发 3 个 | b 收到 3；c 不增长 |
+| a `local_rate_pps=50`，发 200 个广播 | b 收到约 50 份 |
+| b 发 200 个广播 | a 的 `mcast_peer_limited` 增长 |
+| a 的 ACL 拒绝 `224.0.0.0/4` 后发组播 | b 不增长；a 的 `acl_denied` 增长 |
+| 单播 ping a→b、a→c | 通过（回归） |
+
+回归脚本（同一二进制）：`test-linux-netns-tun.sh`、`test-netns-acl-reject.sh`、
+`test-netns-qos-runtime.sh`、`test-netns-reassembly.sh`、`test-netns-ipv6-mtu1280.sh`、
+`test-linux-netns-ipv6.sh`、`test-linux-netns-3node.sh` 全部通过。
+
+本机：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace` 283 passed / 0 failed / 2 ignored。
+
+实施评审、与设计的偏差、IPv6 MTU/link-local 限制见 [MULTICAST.md](MULTICAST.md) §19。

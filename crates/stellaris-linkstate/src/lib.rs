@@ -44,6 +44,12 @@ pub struct Lsa {
     /// Underlay reachable addresses for auto-discovery.
     #[serde(default)]
     pub addrs: Vec<SocketAddr>,
+    /// Overlay multicast groups joined by applications on this node.
+    ///
+    /// Sorted and de-duplicated by the sender. Omitted when empty so an LSA
+    /// from a node without subscriptions is byte-identical to the old format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcast: Vec<IpAddr>,
 }
 
 #[derive(Clone, Debug)]
@@ -386,6 +392,7 @@ mod tests {
                 .collect(),
             overlay_ip: None,
             addrs: Vec::new(),
+            mcast: Vec::new(),
         }
     }
 

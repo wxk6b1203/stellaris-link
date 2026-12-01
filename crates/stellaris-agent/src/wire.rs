@@ -2,10 +2,16 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use stellaris_types::NetworkId;
+use ipnet::IpNet;
+use stellaris_types::{NetworkId, NodeId};
 
 pub const HEADER_LEN: usize = 16;
 pub const VERSION: u8 = 1;
+
+/// Set on frames produced by the local replication path. Receivers must never
+/// forward a replicated frame, and a replicated frame whose destination is
+/// unicast is always a bug (or an attack) and is dropped.
+pub const FLAG_REPLICATED: u8 = 0x04;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MeshHeader {
@@ -66,6 +72,285 @@ pub fn network_hash(network: NetworkId) -> u32 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(network.0.as_bytes());
     u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Destination {
+    Unicast,
+    Broadcast,
+    Multicast,
+}
+
+/// Classify a packet destination against the overlay CIDR.
+///
+/// `255.255.255.255` and the overlay's own directed broadcast address are
+/// broadcast; IPv4 224.0.0.0/4 and IPv6 ff00::/8 are multicast. Everything
+/// else takes the normal unicast FIB path.
+pub fn classify(dst: IpAddr, overlay: &IpNet) -> Destination {
+    match dst {
+        IpAddr::V4(ip) => {
+            if ip.is_broadcast() {
+                return Destination::Broadcast;
+            }
+            if let IpNet::V4(net) = overlay
+                && net.prefix_len() <= 30
+            {
+                let mask = u32::from(net.netmask());
+                let directed = u32::from(net.network()) | !mask;
+                if u32::from(ip) == directed {
+                    return Destination::Broadcast;
+                }
+            }
+            if ip.is_multicast() {
+                Destination::Multicast
+            } else {
+                Destination::Unicast
+            }
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_multicast() {
+                Destination::Multicast
+            } else {
+                Destination::Unicast
+            }
+        }
+    }
+}
+
+/// IPv6 interface-local multicast (ff01::/16) has no meaning beyond one node
+/// and is never replicated.
+pub fn is_interface_local_multicast(dst: IpAddr) -> bool {
+    matches!(dst, IpAddr::V6(ip) if ip.segments()[0] == 0xff01)
+}
+
+/// Link-local unicast address (fe80::/10).
+pub fn is_link_local(dst: IpAddr) -> bool {
+    matches!(dst, IpAddr::V6(ip) if ip.segments()[0] & 0xffc0 == 0xfe80)
+}
+
+/// A synthetic, stable link-local address for a node.
+///
+/// Linux TUN devices auto-generate a random stable-privacy link-local address.
+/// IPv6 link-scoped multicast carries that address as its source, so peers
+/// cannot validate it against the overlay credential. We replace it with an
+/// address derived from the node's Ed25519 identity instead: every peer can
+/// compute the same value from the authenticated `NodeId`, which keeps
+/// link-scoped multicast source addresses stable and spoof-proof.
+pub fn link_local_for(node: NodeId) -> Ipv6Addr {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(node.as_bytes());
+    let mut iid = [0u8; 8];
+    iid.copy_from_slice(&digest[..8]);
+    if iid == [0u8; 8] {
+        iid[7] = 1;
+    }
+    Ipv6Addr::new(
+        0xfe80,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([iid[0], iid[1]]),
+        u16::from_be_bytes([iid[2], iid[3]]),
+        u16::from_be_bytes([iid[4], iid[5]]),
+        u16::from_be_bytes([iid[6], iid[7]]),
+    )
+}
+
+/// Groups every host on the link implicitly joins, plus pure control groups.
+/// They are never advertised or snooped; all of them either go to every peer
+/// or are not replicated at all.
+pub fn is_implicit_group(dst: IpAddr) -> bool {
+    match dst {
+        IpAddr::V4(ip) => matches!(
+            ip.octets(),
+            [224, 0, 0, 1] | [224, 0, 0, 2] | [224, 0, 0, 22]
+        ),
+        IpAddr::V6(ip) => {
+            let segments = ip.segments();
+            (segments[0] == 0xff02
+                && segments[1..7].iter().all(|segment| *segment == 0)
+                && matches!(segments[7], 1 | 2 | 0x16))
+                || (segments[0] == 0xff02
+                    && segments[1..5].iter().all(|segment| *segment == 0)
+                    && segments[5] == 1
+                    && segments[6] & 0xff00 == 0xff00)
+        }
+    }
+}
+
+/// True when a group can be replicated at all.
+pub fn is_replicable_group(dst: IpAddr) -> bool {
+    match dst {
+        IpAddr::V4(ip) => ip.is_multicast(),
+        IpAddr::V6(ip) => ip.is_multicast() && ip.segments()[0] != 0xff01,
+    }
+}
+
+/// True when the packet is IGMP, MLD or ICMPv6 Neighbor Discovery.
+///
+/// These are local link protocols. In the overlay they are replaced by the
+/// LSA subscription sync (IGMP/MLD) or are meaningless without NDP
+/// (133..=136), so they are never replicated.
+pub fn is_membership_control(info: &PacketInfo, packet: &[u8]) -> bool {
+    match info.protocol {
+        2 => true,
+        58 => transport_offset(packet).is_some_and(|(protocol, offset)| {
+            protocol == 58
+                && packet
+                    .get(offset)
+                    .is_some_and(|kind| matches!(kind, 130..=136 | 143))
+        }),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MembershipChange {
+    Join(IpAddr),
+    Leave(IpAddr),
+}
+
+/// Parse an IGMP/MLD membership report into join/leave changes.
+///
+/// Returns `None` only when the packet cannot be an IGMP/MLD report at all.
+/// A valid control packet without membership records (e.g. an IGMP query)
+/// returns `Some(vec![])`. Every access is bounds-checked; malformed records
+/// abort the whole parse instead of applying a partial update.
+pub fn membership_changes(packet: &[u8], info: &PacketInfo) -> Option<Vec<MembershipChange>> {
+    let (protocol, offset) = transport_offset(packet)?;
+    if info.protocol != protocol {
+        return None;
+    }
+    let kind = *packet.get(offset)?;
+    match (protocol, kind) {
+        // IGMPv1/v2 membership report / leave.
+        (2, 0x12 | 0x16) => Some(vec![MembershipChange::Join(read_v4(packet, offset + 4)?)]),
+        (2, 0x17) => Some(vec![MembershipChange::Leave(read_v4(packet, offset + 4)?)]),
+        // IGMPv3 membership report.
+        (2, 0x22) => {
+            let count = read_u16(packet, offset + 6)?;
+            parse_records(packet, offset + 8, count, 4, 4)
+        }
+        // IGMP query: valid control, no membership change.
+        (2, 0x11) => Some(Vec::new()),
+        // MLDv1 listener report / done.
+        (58, 131) => Some(vec![MembershipChange::Join(read_v6(packet, offset + 8)?)]),
+        (58, 132) => Some(vec![MembershipChange::Leave(read_v6(packet, offset + 8)?)]),
+        // MLDv2 membership report.
+        (58, 143) => {
+            let count = read_u16(packet, offset + 6)?;
+            parse_records(packet, offset + 8, count, 16, 16)
+        }
+        // MLD query and the remaining ICMPv6 control types.
+        (58, 130 | 133..=136) => Some(Vec::new()),
+        _ => None,
+    }
+    .map(|changes| {
+        changes
+            .into_iter()
+            .filter(|change| match change {
+                MembershipChange::Join(group) | MembershipChange::Leave(group) => {
+                    is_replicable_group(*group)
+                }
+            })
+            .collect()
+    })
+}
+
+fn read_u16(packet: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([
+        *packet.get(offset)?,
+        *packet.get(offset + 1)?,
+    ]))
+}
+
+fn read_v4(packet: &[u8], offset: usize) -> Option<IpAddr> {
+    let octets: [u8; 4] = packet.get(offset..offset + 4)?.try_into().ok()?;
+    Some(IpAddr::V4(Ipv4Addr::from(octets)))
+}
+
+fn read_v6(packet: &[u8], offset: usize) -> Option<IpAddr> {
+    let octets: [u8; 16] = packet.get(offset..offset + 16)?.try_into().ok()?;
+    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+}
+
+/// Parse the group-record list shared by IGMPv3 and MLDv2.
+fn parse_records(
+    packet: &[u8],
+    start: usize,
+    count: u16,
+    group_len: usize,
+    source_len: usize,
+) -> Option<Vec<MembershipChange>> {
+    // Bound the work done for a hostile packet before touching the record loop.
+    if usize::from(count) > 4096 {
+        return None;
+    }
+    let mut offset = start;
+    let mut changes = Vec::new();
+    for _ in 0..count {
+        let record = packet.get(offset..offset + 4)?;
+        let record_type = record[0];
+        let aux_len = usize::from(record[1]) * 4;
+        let sources = usize::from(u16::from_be_bytes([record[2], record[3]]));
+        let group = match group_len {
+            4 => read_v4(packet, offset + 4)?,
+            16 => read_v6(packet, offset + 4)?,
+            _ => return None,
+        };
+        let sources_end = offset
+            .checked_add(4 + group_len)?
+            .checked_add(sources.checked_mul(source_len)?)?;
+        if sources_end > packet.len() {
+            return None;
+        }
+        let next = sources_end.checked_add(aux_len)?;
+        if next > packet.len() {
+            return None;
+        }
+        match record_type {
+            // MODE_IS_INCLUDE with no sources is a leave; with sources it is
+            // a join. MODE_IS_EXCLUDE is a join (the empty list means "all").
+            1 => changes.push(if sources == 0 {
+                MembershipChange::Leave(group)
+            } else {
+                MembershipChange::Join(group)
+            }),
+            2 | 4 | 5 => changes.push(MembershipChange::Join(group)),
+            // CHANGE_TO_INCLUDE_MODE with no sources leaves the group;
+            // BLOCK_OLD_SOURCES (6) does not change membership.
+            3 => changes.push(if sources == 0 {
+                MembershipChange::Leave(group)
+            } else {
+                MembershipChange::Join(group)
+            }),
+            _ => {}
+        }
+        offset = next;
+    }
+    Some(changes)
+}
+
+/// Build an IGMPv2 General Query from 0.0.0.0 to 224.0.0.1.
+///
+/// The source must not be the local interface address: Linux ignores queries
+/// that appear to come from itself, so an agent-sourced query with the overlay
+/// IP would never refresh the local membership table. 0.0.0.0 is the standard
+/// "no address yet" querier source and is accepted by the kernel.
+pub fn igmp_general_query() -> Vec<u8> {
+    let mut packet = vec![0u8; 28];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+    packet[8] = 1;
+    packet[9] = 2;
+    packet[12..16].copy_from_slice(&[0, 0, 0, 0]);
+    packet[16..20].copy_from_slice(&[224, 0, 0, 1]);
+    recompute_ipv4_checksum(&mut packet);
+    packet[20] = 0x11;
+    packet[21] = 10; // 1 second maximum response time
+    let sum = checksum(&packet[20..]);
+    packet[22..24].copy_from_slice(&sum.to_be_bytes());
+    packet
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -143,7 +428,7 @@ fn parse_v6(packet: &[u8]) -> Option<PacketInfo> {
     let dst = Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?);
     let mut offset = 40;
     let mut fragment = None;
-    let mut ports_protocol = next;
+    let mut ports_protocol;
     while matches!(next, 0 | 43 | 60) {
         if packet.len() < offset + 2 {
             return None;
@@ -155,6 +440,11 @@ fn parse_v6(packet: &[u8]) -> Option<PacketInfo> {
         next = packet[offset];
         offset += len;
     }
+    // The final next-header value is the upper-layer protocol once all
+    // extension headers have been walked. Without this, a packet carrying a
+    // Hop-by-Hop Router Alert (MLD) or Destination Options header would be
+    // reported as protocol 0/43/60 instead of ICMPv6/TCP/UDP.
+    ports_protocol = next;
     if next == 44 {
         if packet.len() < offset + 8 {
             return None;
@@ -373,9 +663,11 @@ fn clamp_tcp(packet: &mut [u8], offset: usize, max_mss: u16, v4: bool) -> bool {
 }
 
 /// Build an ICMP/ICMPv6 "packet too big" error addressed to the original source.
-pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr) -> Option<Vec<u8>> {
+pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr, overlay: &IpNet) -> Option<Vec<u8>> {
     let info = PacketInfo::parse(original)?;
-    if is_icmp_error(original) {
+    // Broadcast/multicast never triggers ICMP (RFC 1812 §4.3.2.7,
+    // RFC 4443 §2.4); the classifier also covers directed broadcasts.
+    if is_icmp_error(original) || classify(info.dst, overlay) != Destination::Unicast {
         return None; // never generate errors for errors, but ICMP Echo may get PTB
     }
     match (local, info.src) {
@@ -485,10 +777,10 @@ pub(crate) fn is_icmp_error(original: &[u8]) -> bool {
 /// Build an ICMP administratively-prohibited error for a denied packet.
 ///
 /// Quoting is limited to the IP header + 8 bytes as required by RFC 792/4443.
-pub fn icmp_admin_prohibited(original: &[u8], local: IpAddr) -> Option<Vec<u8>> {
+pub fn icmp_admin_prohibited(original: &[u8], local: IpAddr, overlay: &IpNet) -> Option<Vec<u8>> {
     let info = PacketInfo::parse(original)?;
-    if is_icmp_error(original) {
-        return None; // never generate errors for errors
+    if is_icmp_error(original) || classify(info.dst, overlay) != Destination::Unicast {
+        return None; // never generate errors for errors or replicated traffic
     }
     match (local, info.src) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
@@ -616,6 +908,10 @@ pub fn decrement_ttl(packet: &mut [u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn overlay() -> IpNet {
+        "10.0.0.0/8".parse().unwrap()
+    }
+
     fn v4_packet() -> Vec<u8> {
         let mut p = vec![0u8; 20 + 8];
         p[0] = 0x45;
@@ -626,6 +922,227 @@ mod tests {
         p[20..22].copy_from_slice(&1234u16.to_be_bytes());
         p[22..24].copy_from_slice(&80u16.to_be_bytes());
         p
+    }
+
+    #[test]
+    fn classify_covers_broadcast_multicast_and_directed_broadcast() {
+        let overlay: ipnet::IpNet = "10.7.0.0/16".parse().unwrap();
+        assert_eq!(
+            classify("255.255.255.255".parse().unwrap(), &overlay),
+            Destination::Broadcast
+        );
+        assert_eq!(
+            classify("10.7.255.255".parse().unwrap(), &overlay),
+            Destination::Broadcast
+        );
+        assert_eq!(
+            classify("10.7.0.1".parse().unwrap(), &overlay),
+            Destination::Unicast
+        );
+        assert_eq!(
+            classify("224.0.0.1".parse().unwrap(), &overlay),
+            Destination::Multicast
+        );
+        assert_eq!(
+            classify("239.1.1.1".parse().unwrap(), &overlay),
+            Destination::Multicast
+        );
+        assert_eq!(
+            classify("ff02::fb".parse().unwrap(), &overlay),
+            Destination::Multicast
+        );
+        assert_eq!(
+            classify("fd00::1".parse().unwrap(), &overlay),
+            Destination::Unicast
+        );
+        // A /31 has no directed broadcast address.
+        let p2p: ipnet::IpNet = "10.9.0.0/31".parse().unwrap();
+        assert_eq!(
+            classify("10.9.0.1".parse().unwrap(), &p2p),
+            Destination::Unicast
+        );
+        assert!(is_interface_local_multicast("ff01::1".parse().unwrap()));
+        assert!(!is_interface_local_multicast("ff02::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn implicit_groups_include_solicited_node_and_control_groups() {
+        for group in [
+            "224.0.0.1",
+            "224.0.0.2",
+            "224.0.0.22",
+            "ff02::1",
+            "ff02::2",
+            "ff02::16",
+            "ff02::1:ff12:3456",
+        ] {
+            assert!(is_implicit_group(group.parse().unwrap()), "{group}");
+        }
+        assert!(!is_implicit_group("239.1.1.1".parse().unwrap()));
+        assert!(!is_implicit_group("ff02::fb".parse().unwrap()));
+    }
+
+    #[test]
+    fn link_local_is_stable_and_identity_derived() {
+        let node = NodeId::new([7u8; 32]);
+        let address = link_local_for(node);
+        assert_eq!(address, link_local_for(node));
+        assert!(is_link_local(IpAddr::V6(address)));
+        assert_ne!(address, link_local_for(NodeId::new([8u8; 32])));
+        assert_eq!(address.segments()[0], 0xfe80);
+    }
+
+    fn igmp_v2(kind: u8, group: [u8; 4]) -> Vec<u8> {
+        let mut packet = vec![0u8; 28];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+        packet[8] = 1;
+        packet[9] = 2;
+        packet[12..16].copy_from_slice(&[10, 7, 0, 1]);
+        packet[16..20].copy_from_slice(&[224, 0, 0, 22]);
+        packet[20] = kind;
+        packet[24..28].copy_from_slice(&group);
+        packet
+    }
+
+    #[test]
+    fn parses_igmp_v2_join_and_leave() {
+        let join = igmp_v2(0x16, [239, 1, 1, 1]);
+        let info = PacketInfo::parse(&join).unwrap();
+        assert_eq!(
+            membership_changes(&join, &info).unwrap(),
+            vec![MembershipChange::Join("239.1.1.1".parse().unwrap())]
+        );
+        let leave = igmp_v2(0x17, [239, 1, 1, 1]);
+        let info = PacketInfo::parse(&leave).unwrap();
+        assert_eq!(
+            membership_changes(&leave, &info).unwrap(),
+            vec![MembershipChange::Leave("239.1.1.1".parse().unwrap())]
+        );
+        // Queries are control packets, not membership changes.
+        let query = igmp_v2(0x11, [0, 0, 0, 0]);
+        let info = PacketInfo::parse(&query).unwrap();
+        assert!(membership_changes(&query, &info).unwrap().is_empty());
+    }
+
+    #[test]
+    fn parses_igmp_v3_group_records() {
+        let mut packet = vec![0u8; 20 + 8 + 8 + 8];
+        let total = packet.len() as u16;
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+        packet[8] = 1;
+        packet[9] = 2;
+        packet[12..16].copy_from_slice(&[10, 7, 0, 1]);
+        packet[16..20].copy_from_slice(&[224, 0, 0, 22]);
+        packet[20] = 0x22;
+        packet[26..28].copy_from_slice(&2u16.to_be_bytes());
+        // Record 1: CHANGE_TO_EXCLUDE_MODE -> join.
+        packet[28] = 4;
+        packet[32..36].copy_from_slice(&[239, 1, 1, 1]);
+        // Record 2: CHANGE_TO_INCLUDE_MODE with no sources -> leave.
+        packet[36] = 3;
+        packet[40..44].copy_from_slice(&[239, 2, 2, 2]);
+        let info = PacketInfo::parse(&packet).unwrap();
+        assert_eq!(
+            membership_changes(&packet, &info).unwrap(),
+            vec![
+                MembershipChange::Join("239.1.1.1".parse().unwrap()),
+                MembershipChange::Leave("239.2.2.2".parse().unwrap())
+            ]
+        );
+        // A truncated record list must not apply a partial update.
+        let info = PacketInfo::parse(&packet[..40]).unwrap();
+        assert!(membership_changes(&packet[..40], &info).is_none());
+    }
+
+    #[test]
+    fn parses_mld_v1_and_v2() {
+        let mut v1 = vec![0u8; 40 + 24];
+        v1[0] = 0x60;
+        v1[6] = 58;
+        v1[40] = 131;
+        v1[48..64].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
+        let info = PacketInfo::parse(&v1).unwrap();
+        assert_eq!(
+            membership_changes(&v1, &info).unwrap(),
+            vec![MembershipChange::Join("ff02::fb".parse().unwrap())]
+        );
+        v1[40] = 132;
+        let info = PacketInfo::parse(&v1).unwrap();
+        assert_eq!(
+            membership_changes(&v1, &info).unwrap(),
+            vec![MembershipChange::Leave("ff02::fb".parse().unwrap())]
+        );
+
+        let mut v2 = vec![0u8; 40 + 8 + 20];
+        v2[0] = 0x60;
+        v2[6] = 58;
+        v2[40] = 143;
+        v2[46..48].copy_from_slice(&1u16.to_be_bytes());
+        v2[48] = 4;
+        v2[52..68].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
+        let info = PacketInfo::parse(&v2).unwrap();
+        assert_eq!(
+            membership_changes(&v2, &info).unwrap(),
+            vec![MembershipChange::Join("ff02::fb".parse().unwrap())]
+        );
+    }
+
+    #[test]
+    fn identifies_membership_and_ndp_control_packets() {
+        let igmp = igmp_v2(0x16, [239, 1, 1, 1]);
+        assert!(is_membership_control(
+            &PacketInfo::parse(&igmp).unwrap(),
+            &igmp
+        ));
+        let mut mld = vec![0u8; 48];
+        mld[0] = 0x60;
+        mld[6] = 58;
+        mld[40] = 143;
+        assert!(is_membership_control(
+            &PacketInfo::parse(&mld).unwrap(),
+            &mld
+        ));
+        let mut ndp = vec![0u8; 48];
+        ndp[0] = 0x60;
+        ndp[6] = 58;
+        ndp[40] = 135;
+        assert!(is_membership_control(
+            &PacketInfo::parse(&ndp).unwrap(),
+            &ndp
+        ));
+        let mut udp = vec![0u8; 28];
+        udp[0] = 0x45;
+        udp[9] = 17;
+        assert!(!is_membership_control(
+            &PacketInfo::parse(&udp).unwrap(),
+            &udp
+        ));
+    }
+
+    #[test]
+    fn igmp_query_has_a_valid_checksum() {
+        let query = igmp_general_query();
+        assert_eq!(query.len(), 28);
+        assert_eq!(query[9], 2);
+        assert_eq!(&query[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&query[16..20], &[224, 0, 0, 1]);
+        assert_eq!(query[20], 0x11);
+        assert_eq!(checksum(&query[20..]), 0);
+    }
+
+    #[test]
+    fn icmp_errors_are_suppressed_for_replicated_destinations() {
+        let overlay: ipnet::IpNet = "10.7.0.0/16".parse().unwrap();
+        let mut packet = v4_packet();
+        packet[16..20].copy_from_slice(&[224, 0, 0, 1]);
+        assert!(icmp_too_big(&packet, 1200, "10.7.0.1".parse().unwrap(), &overlay).is_none());
+        assert!(icmp_admin_prohibited(&packet, "10.7.0.1".parse().unwrap(), &overlay).is_none());
+        packet[16..20].copy_from_slice(&[10, 7, 255, 255]);
+        assert!(icmp_too_big(&packet, 1200, "10.7.0.1".parse().unwrap(), &overlay).is_none());
+        packet[16..20].copy_from_slice(&[10, 7, 0, 2]);
+        assert!(icmp_too_big(&packet, 1200, "10.7.0.1".parse().unwrap(), &overlay).is_some());
     }
 
     #[test]
@@ -728,6 +1245,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_ipv6_upper_layer_protocol_after_extension_headers() {
+        let mut packet = vec![0u8; 48 + 8];
+        packet[0] = 0x60;
+        packet[6] = 0; // Hop-by-Hop
+        packet[40] = 17; // UDP
+        packet[41] = 0; // 8-byte extension header
+        packet[42] = 5; // Router Alert
+        packet[44] = 2; // option length
+        packet[48..50].copy_from_slice(&1234u16.to_be_bytes());
+        packet[50..52].copy_from_slice(&9999u16.to_be_bytes());
+        let info = PacketInfo::parse(&packet).unwrap();
+        assert_eq!(info.protocol, 17);
+        assert_eq!(info.src_port, Some(1234));
+        assert_eq!(info.dst_port, Some(9999));
+        assert!(!is_membership_control(
+            &PacketInfo {
+                protocol: 0,
+                ..info
+            },
+            &packet
+        ));
+    }
+
+    #[test]
+    fn parses_mld_v2_with_router_alert_extension_header() {
+        let mut packet = vec![0u8; 40 + 8 + 8 + 20];
+        packet[0] = 0x60;
+        packet[6] = 0; // Hop-by-Hop
+        packet[40] = 58; // ICMPv6
+        packet[41] = 0;
+        packet[48] = 143;
+        packet[54..56].copy_from_slice(&1u16.to_be_bytes());
+        packet[56] = 4;
+        packet[60..76].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
+        let info = PacketInfo::parse(&packet).unwrap();
+        assert_eq!(info.protocol, 58);
+        assert!(is_membership_control(&info, &packet));
+        assert_eq!(
+            membership_changes(&packet, &info).unwrap(),
+            vec![MembershipChange::Join("ff02::fb".parse().unwrap())]
+        );
+    }
+
+    #[test]
     fn parses_ipv6_fragment_header() {
         let mut p = vec![0u8; 60];
         p[0] = 0x60;
@@ -790,9 +1351,9 @@ mod tests {
         echo[12..16].copy_from_slice(&[10, 0, 0, 1]);
         echo[16..20].copy_from_slice(&[10, 0, 0, 2]);
         echo[20] = 8; // echo request
-        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap()).is_some());
+        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap(), &overlay()).is_some());
         echo[20] = 3; // destination unreachable
-        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap()).is_none());
+        assert!(icmp_too_big(&echo, 1200, "10.0.0.2".parse().unwrap(), &overlay()).is_none());
 
         // IPv4 options move the ICMP type byte.
         let mut options = vec![0u8; 32];
@@ -801,7 +1362,7 @@ mod tests {
         options[12..16].copy_from_slice(&[10, 0, 0, 1]);
         options[16..20].copy_from_slice(&[10, 0, 0, 2]);
         options[24] = 8;
-        assert!(icmp_too_big(&options, 1200, "10.0.0.2".parse().unwrap()).is_some());
+        assert!(icmp_too_big(&options, 1200, "10.0.0.2".parse().unwrap(), &overlay()).is_some());
 
         let mut echo6 = vec![0u8; 48];
         echo6[0] = 0x60;
@@ -809,9 +1370,9 @@ mod tests {
         echo6[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
         echo6[24..40].copy_from_slice(&"fd00::2".parse::<Ipv6Addr>().unwrap().octets());
         echo6[40] = 128;
-        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap()).is_some());
+        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap(), &overlay()).is_some());
         echo6[40] = 1;
-        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap()).is_none());
+        assert!(icmp_too_big(&echo6, 1200, "fd00::2".parse().unwrap(), &overlay()).is_none());
     }
 
     #[test]
@@ -821,7 +1382,7 @@ mod tests {
         orig[9] = 17;
         orig[12..16].copy_from_slice(&[10, 0, 0, 1]);
         orig[16..20].copy_from_slice(&[10, 0, 0, 2]);
-        let err = icmp_too_big(&orig, 1200, "10.0.0.99".parse().unwrap()).unwrap();
+        let err = icmp_too_big(&orig, 1200, "10.0.0.99".parse().unwrap(), &overlay()).unwrap();
         assert_eq!(err[9], 1);
         assert_eq!(err[20], 3);
         assert_eq!(err[21], 4);
@@ -836,7 +1397,7 @@ mod tests {
         orig[9] = 17;
         orig[12..16].copy_from_slice(&[10, 0, 0, 1]);
         orig[16..20].copy_from_slice(&[10, 0, 0, 2]);
-        let err = icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap()).unwrap();
+        let err = icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap(), &overlay()).unwrap();
         assert_eq!(err[9], 1);
         assert_eq!(err[20], 3);
         assert_eq!(err[21], 13);
@@ -846,10 +1407,10 @@ mod tests {
         // ICMP errors are never answered with another error ...
         orig[9] = 1;
         orig[20] = 3; // destination unreachable
-        assert!(icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap()).is_none());
+        assert!(icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap(), &overlay()).is_none());
         // ... but an echo request may be rejected (ping shows the error).
         orig[20] = 8;
-        assert!(icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap()).is_some());
+        assert!(icmp_admin_prohibited(&orig, "10.0.0.99".parse().unwrap(), &overlay()).is_some());
     }
 
     #[test]
@@ -859,7 +1420,7 @@ mod tests {
         orig[6] = 17;
         orig[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
         orig[24..40].copy_from_slice(&"fd00::2".parse::<Ipv6Addr>().unwrap().octets());
-        let err = icmp_admin_prohibited(&orig, "fd00::99".parse().unwrap()).unwrap();
+        let err = icmp_admin_prohibited(&orig, "fd00::99".parse().unwrap(), &overlay()).unwrap();
         assert_eq!(err[6], 58);
         assert_eq!(err[40], 1);
         assert_eq!(err[41], 1);
@@ -872,7 +1433,7 @@ mod tests {
         orig[6] = 17;
         orig[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
         orig[24..40].copy_from_slice(&"fd00::2".parse::<Ipv6Addr>().unwrap().octets());
-        let err = icmp_too_big(&orig, 1280, "fd00::99".parse().unwrap()).unwrap();
+        let err = icmp_too_big(&orig, 1280, "fd00::99".parse().unwrap(), &overlay()).unwrap();
         assert_eq!(err[6], 58);
         assert_eq!(err[40], 2);
         assert_eq!(

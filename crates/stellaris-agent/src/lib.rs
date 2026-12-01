@@ -15,6 +15,7 @@ pub mod identity;
 pub mod link_state;
 pub mod lsa_auth;
 pub mod membership;
+pub mod multicast;
 pub mod peers;
 pub mod policy;
 pub mod reassembly;
@@ -64,6 +65,7 @@ pub struct AgentState {
     /// Live TUN handle, set once the dataplane has created the device.
     pub dataplane_handle: Arc<std::sync::Mutex<Option<crate::dataplane::DataplaneHandle>>>,
     pub policy: Arc<RwLock<policy::Policy>>,
+    pub multicast: Arc<multicast::MulticastTable>,
     pub stats: Arc<stats::Stats>,
     /// Relay URL -> healthy, updated by the transport health probe.
     pub relay_health: Arc<RwLock<BTreeMap<String, bool>>>,
@@ -283,6 +285,7 @@ impl AgentState {
             control_state.manifest_epoch,
             control_state.manifest_generation,
         );
+        let multicast = Arc::new(multicast::MulticastTable::new(config.multicast.clone()));
 
         Ok(Self {
             config: Arc::new(config),
@@ -301,6 +304,7 @@ impl AgentState {
             local_overlay: Arc::new(RwLock::new(local_overlay)),
             dataplane_handle: Arc::new(std::sync::Mutex::new(None)),
             policy,
+            multicast,
             stats: Arc::new(stats::Stats::default()),
             relay_health: Arc::new(RwLock::new(BTreeMap::new())),
             reassembly: Arc::new(std::sync::Mutex::new(reassembly::Reassembler::default())),

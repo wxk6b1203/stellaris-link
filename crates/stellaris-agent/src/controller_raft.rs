@@ -2216,6 +2216,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let mut leader = None;
         for _ in 0..50 {
@@ -2284,6 +2285,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.2".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let mut new_leader = None;
         for _ in 0..100 {
@@ -2354,6 +2356,7 @@ mod tests {
                     }],
                     overlay_ip: Some("10.7.0.1".parse().unwrap()),
                     addrs: vec![],
+                    mcast: Vec::new(),
                 },
             );
         }
@@ -2576,6 +2579,7 @@ mod tests {
                     }],
                     overlay_ip: Some("10.7.0.1".parse().unwrap()),
                     addrs: vec![],
+                    mcast: Vec::new(),
                 },
             );
         }
@@ -2712,6 +2716,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.3".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let mut leader = None;
         for _ in 0..100 {
@@ -2804,6 +2809,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.9".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let mut leader = None;
         for _ in 0..100 {
@@ -2922,6 +2928,7 @@ mod tests {
                     }],
                     overlay_ip: Some("10.7.0.12".parse().unwrap()),
                     addrs: vec![],
+                    mcast: Vec::new(),
                 },
             };
             let mut written = false;
@@ -3011,6 +3018,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.4".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let mut leader = None;
         for _ in 0..100 {
@@ -3164,6 +3172,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         let first = start_single_on_disk(ControllerModel::new(NetworkId::new(), 1), &dir)
             .await
@@ -3211,6 +3220,7 @@ mod tests {
             prefixes: vec![],
             overlay_ip: Some("10.7.0.15".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         node.store.fail_next_commit();
         let result = node
@@ -3241,6 +3251,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         node.raft
             .client_write(ControllerCommand::ApplyLsa { lsa })

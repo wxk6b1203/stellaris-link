@@ -126,6 +126,9 @@ pub struct MemberView {
     pub capabilities: Vec<String>,
     pub links: Vec<String>,
     pub last_seq: u64,
+    /// Multicast groups advertised by this member's latest LSA.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcast: Vec<std::net::IpAddr>,
     /// Per-node credential revision; bumped on every authorization change.
     #[serde(default)]
     pub revision: u64,
@@ -860,6 +863,7 @@ impl ControllerState {
                     capabilities: member.map(|m| m.capabilities.clone()).unwrap_or_default(),
                     links: lsa.links.iter().map(|l| l.to.to_string()).collect(),
                     last_seq: lsa.seq,
+                    mcast: lsa.mcast.clone(),
                     revision: model
                         .member_revisions
                         .get(&lsa.origin)
@@ -882,6 +886,7 @@ impl ControllerState {
                 capabilities: member.capabilities.clone(),
                 links: Vec::new(),
                 last_seq: 0,
+                mcast: Vec::new(),
                 revision: model.member_revisions.get(node).copied().unwrap_or(1),
             });
         }
@@ -1331,6 +1336,7 @@ impl ControllerState {
                     capabilities: grant.map(|g| g.capabilities.clone()).unwrap_or_default(),
                     links: lsa.links.iter().map(|l| l.to.to_string()).collect(),
                     last_seq: lsa.seq,
+                    mcast: lsa.mcast.clone(),
                     revision: revisions.get(&lsa.origin).copied().unwrap_or(1),
                 }
             })
@@ -1350,6 +1356,7 @@ impl ControllerState {
                 capabilities: grant.capabilities.clone(),
                 links: Vec::new(),
                 last_seq: 0,
+                mcast: Vec::new(),
                 revision: revisions.get(node).copied().unwrap_or(1),
             });
         }
@@ -3763,6 +3770,7 @@ secret = "s3cret"
             prefixes: Vec::new(),
             overlay_ip: Some("10.7.0.7".parse().unwrap()),
             addrs: Vec::new(),
+            mcast: Vec::new(),
         };
         let post = |body: String| {
             app.clone().oneshot(
@@ -4593,6 +4601,7 @@ prefixes = ["192.168.92.0/24"]
                 }],
                 overlay_ip: Some("10.7.0.1".parse().unwrap()),
                 addrs: vec![],
+                mcast: Vec::new(),
             })
             .unwrap();
         state.record_ack(node, 3, Some(state.epoch)).unwrap();
@@ -4641,6 +4650,7 @@ epoch = 1
                 }],
                 overlay_ip: Some("10.7.0.1".parse().unwrap()),
                 addrs: vec![],
+                mcast: Vec::new(),
             })
             .unwrap();
         drop(state);
@@ -5191,6 +5201,7 @@ leader_id = "{}"
                 }],
                 overlay_ip: Some("10.7.0.1".parse().unwrap()),
                 addrs: vec![],
+                mcast: Vec::new(),
             })
             .unwrap();
         let model = state.model();
@@ -5232,6 +5243,7 @@ prefixes = ["192.168.50.0/24"]
             prefixes: vec![],
             overlay_ip: None,
             addrs: vec![],
+            mcast: Vec::new(),
         };
         assert!(state.apply_lsa(unknown).is_err());
 
@@ -5246,6 +5258,7 @@ prefixes = ["192.168.50.0/24"]
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         assert!(state.apply_lsa(allowed).unwrap());
 
@@ -5260,8 +5273,50 @@ prefixes = ["192.168.50.0/24"]
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         assert!(state.apply_lsa(bad_prefix).is_err());
+    }
+
+    #[tokio::test]
+    async fn lsa_multicast_subscription_appears_in_snapshot_and_manifest() {
+        let state = state();
+        let b = stellaris_types::NodeId::new([2u8; 32]);
+        state
+            .apply_lsa(Lsa {
+                origin: b,
+                seq: 1,
+                zone: None,
+                links: Vec::new(),
+                prefixes: vec![stellaris_linkstate::Prefix {
+                    prefix: "10.7.0.2/32".parse().unwrap(),
+                    metric: 0,
+                }],
+                overlay_ip: Some("10.7.0.2".parse().unwrap()),
+                addrs: Vec::new(),
+                mcast: vec!["239.1.1.1".parse().unwrap()],
+            })
+            .unwrap();
+        let snapshot = state.snapshot_current(None).await;
+        let member = snapshot
+            .members
+            .iter()
+            .find(|member| member.node_id == b.to_string())
+            .expect("member b in snapshot");
+        assert_eq!(
+            member.mcast,
+            vec!["239.1.1.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        let manifest = state.manifest();
+        let member = manifest
+            .members
+            .iter()
+            .find(|member| member.node_id == b.to_string())
+            .expect("member b in manifest");
+        assert_eq!(
+            member.mcast,
+            vec!["239.1.1.1".parse::<std::net::IpAddr>().unwrap()]
+        );
     }
 
     #[test]
@@ -5309,6 +5364,7 @@ prefixes = ["192.168.50.0/24"]
                 prefixes: vec![],
                 overlay_ip: None,
                 addrs: Vec::new(),
+                mcast: Vec::new(),
             })
             .unwrap();
         state
@@ -5327,6 +5383,7 @@ prefixes = ["192.168.50.0/24"]
                 }],
                 overlay_ip: None,
                 addrs: Vec::new(),
+                mcast: Vec::new(),
             })
             .unwrap();
         let snapshot = state.snapshot(Some(a));

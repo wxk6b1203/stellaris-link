@@ -35,7 +35,7 @@
 ```text
 cargo fmt --check                                          ✅
 cargo clippy --all-targets -- -D warnings                  ✅
-cargo test                                                 236 passed（2026-11-29 更新；历史段落中的数字为当时数据）
+cargo test                                                 283 passed（2026-12-01 更新；历史段落中的数字为当时数据）
 ```
 
 覆盖：
@@ -47,6 +47,7 @@ cargo test                                                 236 passed（2026-11-
 - Raft 3 节点/快照/磁盘只读
 - relay 建连/failover
 - per-class queue
+- 广播/组播复制、IGMP/MLD 侦听、LSA 订阅同步、IPv6 link-local 组播、限速/ACL
 
 ### 2.2 真实物理三主机
 

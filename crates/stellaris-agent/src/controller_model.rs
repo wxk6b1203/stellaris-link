@@ -1112,6 +1112,7 @@ mod tests {
             }],
             overlay_ip: None,
             addrs: Vec::<SocketAddr>::new(),
+            mcast: Vec::new(),
         }
     }
 

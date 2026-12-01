@@ -70,6 +70,9 @@ pub async fn run(
         connections: RwLock::new(HashMap::new()),
         seq: AtomicU64::new(now_seq()),
     });
+    // Subscribe before the first publish so a membership change racing with
+    // startup cannot fall into the gap between publish and subscribe.
+    let mut mcast_version = state.multicast.subscribe();
     service.publish_local();
     {
         let service = service.clone();
@@ -99,13 +102,33 @@ pub async fn run(
                     .expire(Duration::from_secs(30));
                 if removed > 0 {
                     service.recompute();
+                    let db = service.db.read().unwrap_or_else(|e| e.into_inner());
+                    service
+                        .state
+                        .multicast
+                        .retain_remote(|node| db.get(node).is_some());
                 }
                 service.prune_signatures();
             }
         });
     }
 
-    while let Some(event) = conn_rx.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = conn_rx.recv() => event,
+            changed = mcast_version.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                // A local membership change must be visible to the rest of the
+                // mesh immediately, not after the next periodic LSA tick.
+                service.publish_local();
+                continue;
+            }
+        };
+        let Some(event) = event else {
+            break;
+        };
         match event {
             ControlEvent::Up {
                 node,
@@ -178,6 +201,9 @@ impl Service {
                 tracing::debug!(origin = %lsa.origin.short(), seq = lsa.seq, "stale LSA replay dropped");
                 return;
             }
+        }
+        if lsa.origin != self.state.node_id {
+            self.state.multicast.apply_remote(lsa.origin, &lsa.mcast);
         }
         self.discover(&lsa);
         let changed = {
@@ -259,6 +285,7 @@ impl Service {
             }
         };
         if removed {
+            self.state.multicast.remove_remote(node);
             self.publish_local();
         }
     }
@@ -320,6 +347,7 @@ impl Service {
             for node in &revoked {
                 signatures.remove(node);
                 floor.remove(node);
+                self.state.multicast.remove_remote(*node);
             }
         }
         self.recompute();
@@ -527,6 +555,9 @@ fn local_lsa(state: &AgentState, seq: u64, connected: &HashSet<NodeId>) -> Lsa {
         prefixes,
         overlay_ip: state.local_overlay(),
         addrs: state.config.transport.advertise.clone(),
+        mcast: state
+            .multicast
+            .local_groups_for_lsa(state.config.multicast.max_groups),
     }
 }
 
@@ -604,5 +635,42 @@ zone = "az-b"
         );
         let lsa = local_lsa(&state, 2, &connected);
         assert_eq!(lsa.links[0].metric, 30);
+    }
+
+    #[test]
+    fn local_lsa_advertises_sorted_snooped_groups() {
+        let dir =
+            std::env::temp_dir().join(format!("stellaris-ls-mcast-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = format!(
+            r#"
+[node]
+name = "a"
+state_dir = "{}"
+overlay_ip = "10.7.0.1"
+
+[network]
+name = "demo"
+cidr = "10.7.0.0/16"
+
+[routing]
+link_state = true
+"#,
+            dir.display()
+        );
+        let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
+        state.multicast.apply_local(&[
+            crate::wire::MembershipChange::Join("239.2.2.2".parse().unwrap()),
+            crate::wire::MembershipChange::Join("239.1.1.1".parse().unwrap()),
+            crate::wire::MembershipChange::Join("224.0.0.1".parse().unwrap()),
+        ]);
+        let lsa = local_lsa(&state, 1, &HashSet::new());
+        assert_eq!(
+            lsa.mcast,
+            vec![
+                "239.1.1.1".parse::<std::net::IpAddr>().unwrap(),
+                "239.2.2.2".parse::<std::net::IpAddr>().unwrap()
+            ]
+        );
     }
 }
