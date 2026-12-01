@@ -2405,8 +2405,21 @@ stellaris_controller_raft_last_applied {}\n",
 }
 
 #[derive(Debug, Deserialize)]
+struct ModelQuery {
+    /// Skip the leader ReadIndex; explicit opt-in for diagnostics/follower
+    /// reads that accept a stale applied state.
+    #[serde(default)]
+    allow_stale: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct SnapshotQuery {
     node: Option<String>,
+    /// Skip the leader ReadIndex and serve the local applied state. Explicit
+    /// opt-in for follower/read-only clients that accept a stale snapshot; the
+    /// normal member path stays linearizable and is fenced by generation.
+    #[serde(default)]
+    allow_stale: bool,
 }
 
 async fn controller_error(state: &ControllerState, code: u16, message: String) -> Response {
@@ -2440,18 +2453,26 @@ async fn snapshot(
         }
         None => None,
     };
-    if let Err(e) = state.linearize().await {
+    if !query.allow_stale
+        && let Err(e) = state.linearize().await
+    {
         return (StatusCode::SERVICE_UNAVAILABLE, e).into_response();
     }
     Json(state.snapshot_current(local).await).into_response()
 }
 
-async fn model(State(state): State<ControllerState>, headers: HeaderMap) -> Response {
+async fn model(
+    State(state): State<ControllerState>,
+    headers: HeaderMap,
+    Query(query): Query<ModelQuery>,
+) -> Response {
     let admin = state.admin_authorized(&headers);
     if !admin && !state.authorized(&headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Err(error) = state.linearize().await {
+    if !query.allow_stale
+        && let Err(error) = state.linearize().await
+    {
         return controller_error(&state, 503, error).await;
     }
     let model = state.model_current().await;

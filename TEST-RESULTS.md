@@ -895,9 +895,10 @@ socket 仍 join 时后稳定通过；同时用 `/v1/model`、`/v1/snapshot`、`/
 **结论**：真实 VPC、跨地域公网、N0 relay、IPv6、controller 模式和 MTU 异构路径下，
 广播/组播复制、IGMP/MLD 侦听与 LSA 同步均工作。
 
-**附带发现（非本次改动）**：在 2 vCPU 的临时机上也尝试了 3 controller Raft HA。
-leader 选举、Raft mTLS 和 bootstrap 成功；但现有 `test-real-3host-ha.sh` 要求从每个
-follower 的 `/v1/snapshot` 直接读到数据，而当前代码在 follower 上返回
-`503 raft linearizable read failed: has to forward request to Some(leader)`。这是既有的
-controller follower 读/转发语义，与广播/组播改动无关；本次 controller 模式测试使用
-leader（单 controller），全部通过。
+**附带修复（测试基础设施/读语义）**：3 controller Raft HA 在临时机上的原始失败是
+`test-real-3host-ha.sh` 从 follower 的 `/v1/snapshot` 读数据，而 follower 默认必须
+返回 `503 ... forward request to Some(leader)`（设计中的 follower read 是 opt-in）。
+已实现 `/v1/snapshot?allow_stale=true` 和 `/v1/model?allow_stale=true`（默认行为不变，
+仍然 leader 线性化读），并把两个 HA/bootstrap 测试改为显式 opt-in；随后 3 controller
+HA、leader kill、新 leader 选举和 surviving replica snapshot 全部通过。
+另修正了 9 个仓库内测试脚本缺失的可执行位（CI 以 `./scripts/...` 直接执行）。

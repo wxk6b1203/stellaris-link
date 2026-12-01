@@ -551,7 +551,8 @@ data: {"connected":true,"epoch":7,"generation":43}
 GET  /v1/status          # 网络/generation/route/ack 数
 GET  /v1/policy          # {acl, qos}
 PUT  /v1/policy          # replace ACL/QoS policy, persisted
-GET  /v1/snapshot?node=<id>  # {network_id, epoch, generation, members[{node_id,zone,overlay_ip,addrs,prefixes,links,last_seq}], routes[], signature}
+GET  /v1/snapshot?node=<id>[&allow_stale=true]  # {network_id, epoch, generation, members[{node_id,zone,overlay_ip,addrs,prefixes,links,last_seq,mcast[]}], routes[], signature}
+GET  /v1/model[?allow_stale=true]         # Raft state-machine model (admin or member view)
 POST /v1/routes          # {prefix, via, metric}
 POST /v1/lsa             # LSA {origin,seq,zone,links[],prefixes[]}
 POST /v1/ack             # {node, generation, epoch}

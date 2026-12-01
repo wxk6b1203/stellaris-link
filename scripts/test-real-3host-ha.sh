@@ -98,9 +98,9 @@ print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101
 PY
 )
 ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA' 'http://${pips[$((L-1))]}:7801/v1/lsa'" >/dev/null
-sleep 1
+sleep 3
 for i in 1 2 3; do
-  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE&allow_stale=true'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
     echo "FAIL: replica $i snapshot missing member" >&2; exit 1; }
 done
 echo "physical snapshot ok on all 3 replicas"
@@ -123,10 +123,10 @@ print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101
 PY
 )
 ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA2' 'http://${pips[$((NL-1))]}:7801/v1/lsa'" >/dev/null
-sleep 1
+sleep 3
 for i in 1 2 3; do
   [[ "$i" == "$L" ]] && continue
-  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE&allow_stale=true'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
     echo "FAIL: replica $i snapshot missing member after failover" >&2; exit 1; }
 done
 echo "physical failover snapshot ok on surviving replicas"
