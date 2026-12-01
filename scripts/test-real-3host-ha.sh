@@ -7,6 +7,7 @@ set -euo pipefail
 # Optional:
 #   BIN          remote controller path (default /opt/stellaris/stellaris-controller)
 #   DIR          remote state dir (default /opt/stellaris/ha)
+#   CPORT/RPORT  controller HTTP/Raft ports (default 7801/7901)
 H1="${H1:?set H1}"; H2="${H2:?set H2}"; H3="${H3:?set H3}"
 P1="${P1:?set P1}"; P2="${P2:?set P2}"; P3="${P3:?set P3}"
 BIN="${BIN:-/opt/stellaris/stellaris-controller}"

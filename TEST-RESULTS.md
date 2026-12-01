@@ -923,4 +923,6 @@ HA、leader kill、新 leader 选举和 surviving replica snapshot 全部通过�
 完整 Linux CI 套件（TLS、ACK、审批、failover、bootstrap、quorum、membership、netns TUN/ACL/重组/3 节点 controller/IPv6 MTU/QoS/route takeover/drain/multicast）在本轮修复后全部通过。另有
 `test-controller-state-ha.sh`、`test-controller-raft-3node.sh`、
 `test-controller-raft-tls-3node.sh`、`test-netns-route-safety.sh`、
-`test-raft-persistence.sh` 通过。
+`test-raft-persistence.sh`、NAT44/NAT66、mDNS/UDP discovery 通过。
+`test-real-3host-ha.sh` 增加了 `CPORT/RPORT` 参数，已用 `CPORT=5761 RPORT=5762`
+在深圳 3 台主机上实际跑通（leader kill → 新 leader → surviving replica snapshot）。
