@@ -35,7 +35,7 @@
 ```text
 cargo fmt --check                                          ✅
 cargo clippy --all-targets -- -D warnings                  ✅
-cargo test                                                 284 macOS / 285 Linux passed（2026-12-01 更新；历史段落中的数字为当时数据）
+cargo test                                                 284 macOS / 285 Linux passed（2026-12-02 更新；历史段落中的数字为当时数据）
 ```
 
 覆盖：
