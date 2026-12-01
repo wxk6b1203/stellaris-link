@@ -1,0 +1,387 @@
+# 广播/组播复制设计（L3）
+
+> 状态：**设计文档，未实施**（2026-12-01）。
+> 关联：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[ADVANCED-ROUTING.md](ADVANCED-ROUTING.md)、[MULTI-NETWORK.md](MULTI-NETWORK.md)、[examples/policy.toml](examples/policy.toml)
+
+## 0. 背景
+
+数据面是 L3 TUN。目的地址是广播/组播的 IP 包从本机 TUN 读出后，在 `route_outbound_priority` 里查 FIB 得不到可用的下一跳，被静默丢弃；从 mesh 收到的广播/组播在 `decide_inbound_inner` 里被当成中转流量，以 `no transit route` 丢弃。数据面目前没有任何广播/组播处理。
+
+本设计在现有 L3 数据面上增加**复制**：本机发出的广播/组播复制给一组已连接 peer，对端直接投递到 TUN。不改 MeshHeader 的长度，不做 L2。
+
+[ARCHITECTURE.md](ARCHITECTURE.md) §0.2 的非目标是“L2 广播/组播/ARP 完整模拟”。本设计不做 L2，两者不冲突。
+
+适用场景：mDNS/SSDP 等服务发现、局域网游戏的 UDP 广播发现、组播流。Minecraft 这类“填 IP 加入”的联机走单播，不依赖本设计。
+
+## 1. 目标与非目标
+
+目标：
+
+- IPv4 有限广播（255.255.255.255）、子网定向广播、组播（224.0.0.0/4）；
+- IPv6 组播（ff00::/8）；
+- 复制流量经过 ACL 和 QoS；
+- IGMP/MLD 侦听加订阅同步，只发给有成员的节点；
+- 每 peer 限速，防广播风暴。
+
+非目标：
+
+- L2、ARP、MAC；
+- DHCP（源 0.0.0.0 仍被反欺骗拦截，继续用 IPAM）；
+- IPv6 `fe80::` 与 NDP 端到端；
+- 非直连 peer 接收复制（中转节点后面的成员收不到）；
+- 子网网关后面 LAN 网段的广播。
+
+## 2. 行为不变量
+
+1. **只在本机 TUN 读到的包上复制。** 从 mesh 收到的复制包只投递到 TUN，绝不再次复制。所以没有环，不需要生成树。
+2. **广播/组播绝不产生 ICMP。** PTB 和 admin prohibited 都不发（RFC 1812 §4.3.2.7、RFC 4443 §2.4）。
+3. **不改 TTL，不做 MSS clamp，不做 PTB。** 复制是一跳直达，接收方内核按自己的组关系决定投不投递。
+4. **控制协议不复制：** IGMP、MLD、ICMPv6 NDP（133–136）。overlay 里由订阅同步代替，复制过去只是噪音。
+5. **没有已知订阅者的组仍然泛洪。** 正确性优先，侦听只减少“已知有人订阅”的组的流量。
+
+## 3. 配置
+
+`crates/stellaris-types/src/config.rs` 新增 `MulticastConfig`，挂到 `Config.multicast`：
+
+```toml
+[multicast]
+enabled = true              # false = 完全恢复旧行为（广播/组播静默丢弃）
+snooping = true             # IGMP/MLD 侦听 + 订阅同步；false = MVP 行为，全量复制
+max_fanout = 0              # 每帧最多复制给多少个 peer；0 = 不限
+relay_recipients = true     # 是否复制给只有 relay 路径的 peer
+local_rate_pps = 500        # 本机发出的广播/组播限速；0 = 不限
+local_rate_bps = 4000000
+peer_rate_pps = 500         # 每个远端 peer 发来的复制流量限速；0 = 不限
+peer_rate_bps = 4000000
+querier = true              # 周期性向 TUN 注入 IGMP General Query（仅 IPv4）
+query_interval_secs = 125
+max_groups = 64             # 每节点向 LSA 宣告的组数上限
+```
+
+| 字段 | 说明 |
+|---|---|
+| `enabled` | 总开关。关闭时行为与现状一致 |
+| `snooping` | 关闭即 MVP：所有已连接 peer 都收到 |
+| `max_fanout` | 放大倍数的硬上限，和限速互补 |
+| `relay_recipients` | relay 路径上的复制会消耗 relay 带宽；关闭后这些成员收不到广播 |
+| `local_rate_*` | 约束本机应用泛洪广播时的放大倍数 |
+| `peer_rate_*` | 约束单个远端成员发来的复制流量 |
+| `querier` / `query_interval_secs` | 见 §8.3 |
+| `max_groups` | LSA 大小上限，防成员宣告过多组 |
+
+`Config::validate()` 增加：`query_interval_secs >= 10`。
+
+## 4. 目的地址分类（wire.rs）
+
+新增：
+
+```rust
+pub enum Destination { Unicast, Broadcast, Multicast }
+
+pub fn classify(dst: IpAddr, overlay: &IpNet) -> Destination;
+
+/// IGMP、MLD、ICMPv6 NDP：不复制。
+pub fn is_membership_control(info: &PacketInfo, packet: &[u8]) -> bool;
+```
+
+| 目的地址 | 判定 |
+|---|---|
+| 255.255.255.255 | 广播 |
+| overlay CIDR 的广播地址（如 10.7.0.0/16 的 10.7.255.255） | 广播 |
+| 224.0.0.0/4 | 组播 |
+| ff00::/8 | 组播；其中 ff01::/16（接口本地）不复制，计数 |
+| 其他 | 单播，走原路径 |
+
+**ICMP 护栏：** `icmp_too_big` 和 `icmp_admin_prohibited` 的入口增加判断，目的地址是广播/组播时直接返回 `None`。所有调用方因此自动满足不变量 2，不需要逐处修改。
+
+**MeshHeader：** `flags` 的 bit2 定义为 `FLAG_REPLICATED`（bit0 是 control，bit1 是 ECN）。旧节点只解码不校验 `flags`，兼容。
+
+## 5. 订阅与限速状态（新模块 `multicast.rs`）
+
+```rust
+pub struct MulticastTable {
+    local: RwLock<BTreeMap<IpAddr, Membership>>,                    // 从本机 TUN 侦听到的组
+    remote: RwLock<HashMap<IpAddr, BTreeMap<NodeId, Instant>>>,     // 组 -> 已宣告的节点
+    version: watch::Sender<u64>,                                    // local 变化时 +1
+    local_limiter: TokenBucket,                                     // 出站复制限速
+    peer_limiters: Mutex<HashMap<NodeId, TokenBucket>>,             // 每 peer 入站限速
+}
+
+pub enum Recipients { All, Some(SmallVec<[NodeId; 8]>) }
+
+pub fn recipients(&self, group: Option<IpAddr>, peers: &PeerRegistry, cfg: &MulticastConfig)
+    -> Recipients;
+```
+
+`recipients()` 的选择规则，按顺序：
+
+1. 广播，或组属于“本链路所有节点”集合（224.0.0.1、224.0.0.2、ff02::1、ff02::2）→ `All`。这些组每台主机都隐式加入，不靠报告。
+2. 未开 `snooping`，或该组没有任何已知远端订阅者 → `All`。
+3. 否则 → 订阅者与已连接 peer 的交集。
+
+`All` 和 `Some` 都按“直连路径优先、relay 路径排后、同路径按 NodeId 排序”排好，再按 `max_fanout` 截断。排序稳定是为了截断时总是同一批 peer。`relay_recipients = false` 时在排序后剔除 relay peer。
+
+**性能：** `PeerRegistry::list()` 会克隆全部 `PeerState`，不能每个广播包调一次。给 `PeerRegistry` 增加带版本号的 `connected_snapshot() -> Arc<ConnectedSet>`，只在连接状态变化时重建，`recipients()` 复用它。
+
+`AgentState` 增加 `pub multicast: Arc<MulticastTable>`。
+
+## 6. 出站复制（dataplane.rs）
+
+`route_outbound_priority` 目前返回 `Option<(NodeId, Bytes, i32, Option<usize>)>`，改为返回判定：
+
+```rust
+pub enum OutboundDecision {
+    Unicast { next: NodeId, frame: Bytes, priority: i32, class: Option<usize> },
+    Replicate { frame: Bytes, recipients: Recipients, priority: i32, class: Option<usize> },
+}
+```
+
+新流程，在查 FIB 之前插入：
+
+```text
+PacketInfo::parse
+  → 是 IGMP/MLD 且开了 snooping？→ 更新 local 表，返回 None（不复制）
+  → 是控制协议（IGMP/MLD/NDP）？  → mcast_skipped_control++，返回 None
+  → classify == Unicast？         → 走原路径，不变
+  → 广播/组播：
+      ACL    policy.check(Outbound 或 Forward, info, peer = None, zone = None)
+             拒绝 → 审计日志 + acl_denied++（复用现有代码）→ None
+      QoS    policy.apply_qos(模板, Outbound) 一次
+             RateLimited → qos_rate_limited++ → None
+      限速   local_limiter.allow(len) → 否则 mcast_local_limited++ → None
+      目标   recipients = multicast.recipients(group)
+      封装   frame = MeshHeader(flags |= FLAG_REPLICATED) + 模板
+      → Replicate
+```
+
+说明：
+
+- **ACL 的 `peer` 传 `None`。** 一条复制流对应 N 个 peer，无法对应单个 peer，所以带 `peer = X` 的规则对复制流量不生效。按 `dst` 前缀的规则（如 `dst = "224.0.0.0/4"`）现有的 `AclRule::matches` 直接支持，不需要改。
+- **QoS 只对模板做一次。** DSCP 标记和类令牌桶都按“源包”计一次，而不是按份数。各份拷贝共享同一个 `Bytes`。
+- **`Forward` 方向**与单播一致：源地址属于 `dataplane.advertise` 的包按 `Forward` 处理（子网网关转发 LAN 广播的场景）。
+
+`outbound_loop`：`Replicate` 跳过 `outbound_ptb`，只入队**一个** `EgressFrame`。
+
+`EgressFrame.next: NodeId` 改为：
+
+```rust
+enum Next { One(NodeId), Many(SmallVec<[NodeId; 8]>) }
+```
+
+`egress_worker` 出队时展开：`Many` 逐个 `transport.send`，失败按现有逻辑计数（`datagram_too_large` 等）。这样队列里一个广播只占一个槽位，按包数和字节数的队列上限不会被广播瞬间撑爆，单播不受影响。`IrohTransport::send` 内部没有真正的 await，N 次发送不会让 worker 长时间让出。
+
+## 7. 入站投递（dataplane.rs）
+
+`decide_inbound_inner` 在反欺骗检查之后、`too_big_action` 之前插入：
+
+```text
+classify(info.dst) 是广播/组播：
+  1. peer 限速   peer_limiters[from].allow(len) → 否则 Drop("mcast rate limited")
+  2. direction = Inbound，policy.check(...)
+        拒绝 → Drop("acl denied")     // 不发 ICMP，由 §4 的护栏保证
+  3. policy.apply_qos(Inbound) → RateLimited 则 Drop
+  4. Deliver
+```
+
+并且**显式跳过** `too_big_action`（组播不发 PTB）和 transit 分支。组播包即使 FIB 里碰巧有匹配前缀，也只能投递，不能转发。
+
+第 1 步的 peer 限速属于增强阶段；MVP 阶段 `peer_rate_*` 不生效。
+
+**防御性检查：** `flags` 带 `FLAG_REPLICATED` 但目的是单播的包，丢弃并计数。即使将来有代码路径出错，复制包也不会被当成单播中转。
+
+反欺骗不用改：源地址仍须属于该 peer 的凭据，或持有 `transit` 能力，组播同样适用。
+
+## 8. IGMP/MLD 侦听
+
+### 8.1 解析（wire.rs）
+
+```rust
+pub enum MembershipChange { Join(IpAddr), Leave(IpAddr) }
+pub fn membership_changes(packet: &[u8], info: &PacketInfo) -> Option<Vec<MembershipChange>>;
+```
+
+传输层偏移复用 `wire.rs` 现有的 `transport_offset()`。
+
+| 协议 | 识别 | Join | Leave |
+|---|---|---|---|
+| IGMPv2 | IPv4 proto 2，type 0x12 / 0x16 | 组地址字段 | type 0x17 |
+| IGMPv3（Linux 默认） | type 0x22，逐条记录 | 记录类型 1/2/4/5；或 3 且源列表非空 | 记录类型 1 或 3 且**源列表为空** |
+| MLDv1 | ICMPv6 type 131 | 组地址字段 | type 132 |
+| MLDv2（Linux 默认） | type 143 | 记录语义同 IGMPv3 | 同上 |
+
+所有解析严格做边界检查。任何截断或畸形都返回 `None`，然后按“不是控制协议”继续走复制：宁可多复制，不可误丢。
+
+**不宣告的组：** 224.0.0.1、224.0.0.2、224.0.0.22、ff02::1、ff02::2、ff02::16，以及 solicited-node（ff02::1:ff00:0/104）。这些是每台主机都隐式加入的组，或纯控制组。
+
+### 8.2 本机表
+
+应用加入组播时，内核把 IGMP/MLD 报告写进 TUN，agent 在出站路径上截获并更新 `local` 表，同时 `version` 加一（触发 §9 的立即发布）。控制协议本身不复制。
+
+### 8.3 老化与查询
+
+- **IPv4**：`querier = true` 时，TUN 起来约 2 秒后注入一次 IGMP General Query，之后每 `query_interval_secs` 一次。源地址用本节点 overlay IP，目的 224.0.0.1，type 0x11，max response 1 秒。内核会回应现有的组关系，agent 借此刷新时间戳。超过 3 个周期没有报告的组移除。
+- **启动时补一次查询是必要的。** agent 重启后 `local` 表是空的，而内核里的组关系还在。Linux 没有查询器时只在入组那一刻发几次报告，之后不再周期性报告。
+- **IPv6 不做查询。** MLD 报文要求链路本地源地址，TUN 上没有链路本地地址。所以 IPv6 组关系只在加入/离开时更新，不老化。这是已知限制。
+
+## 9. 订阅同步（LSA）
+
+### 9.1 结构
+
+`crates/stellaris-linkstate/src/lib.rs` 的 `Lsa` 增加：
+
+```rust
+#[serde(default, skip_serializing_if = "Vec::is_empty")]
+pub mcast: Vec<IpAddr>,   // 排序、去重、最多 max_groups 个
+```
+
+签名已经覆盖整个 JSON（`lsa_auth::signing_payload`），新字段自动受签名保护，不能被篡改。
+
+### 9.2 发送
+
+- `local_lsa()` 有两份（`link_state.rs` 和 `control_client.rs`），都从 `multicast.local_groups()` 填充。
+- 目前 LSA 每 5 秒（P2P）或 10 秒（到 controller）才发一次，应用入组后要等这么久别人才知道。改为订阅 `MulticastTable.version`，有变化立即发布：`link_state::Service` 的主循环加一个 select 分支；`control_client` 记录上次发送时的版本号，版本变了就不等 10 秒。
+
+### 9.3 接收
+
+- **P2P 洪泛**：在 `link_state::Service::publish()` 里，验签、`lsa_authorized`、序列号下限都通过之后调用 `multicast.apply_remote(origin, &lsa.mcast)`。这些校验已经存在，订阅信息不需要新的安全逻辑。`on_down`、过期、撤销时调用 `remove_remote(origin)`。
+- **controller 模式**：LSA 整体存在 controller 状态的 `lsas: BTreeMap<NodeId, Lsa>` 里并经 Raft 复制，`mcast` 字段自动随之复制，controller 的存储不用改。要改的是快照视图：`MemberView` 增加 `mcast` 字段，从对应的 LSA 填充。`members` 本来就在快照签名范围内，该字段自动受保护。成员侧在 `apply_verified_snapshot` 的 `apply_members` 之后调用 `apply_remote`。
+
+### 9.4 校验与兼容
+
+- 收到的 `mcast` 只保留合法组播地址，超过 `max_groups` 的截断，其余忽略。
+- `skip_serializing_if` 让没有订阅的节点产生的 LSA 与旧格式逐字节相同，旧节点可以验签。有订阅的节点发出的 LSA 会被旧节点拒收（旧节点重新序列化时丢掉未知字段，验签不匹配）。需要整网同批升级。
+- 没开 `routing.link_state` 也没有 controller 的部署，订阅信息传不出去，自动退回“未知组泛洪”，也就是 MVP 行为。
+
+## 10. 限速与风暴抑制
+
+三层，各管一件事：
+
+| 层 | 管什么 | 实现 |
+|---|---|---|
+| QoS 类 | 源速率、优先级、DSCP | 不用改。`QosClass` 按 `dst = "224.0.0.0/4"` 匹配即可，每个源包计一次 |
+| `local_rate_*` | 本机应用泛洪广播时的放大倍数 | 出站复制路径上的一个令牌桶，按源包计数 |
+| `peer_rate_*` | 某个远端成员大量发复制流量 | 每 `from` 一个令牌桶，入站路径 |
+
+令牌桶复用 `policy.rs` 的 `Bucket`（改成 `pub(crate)`）。peer 桶惰性创建，顺带清理空闲 peer 的桶。
+
+QoS 类的示例：
+
+```toml
+[qos]
+enabled = true
+[[qos.classes]]
+name = "mcast"
+dst = "224.0.0.0/4"
+priority = -5
+rate_pps = 200
+burst = 400
+```
+
+## 11. 可观测性
+
+`stats.rs` 新增计数：
+
+| 计数 | 含义 |
+|---|---|
+| `mcast_replicated` / `mcast_copies` / `mcast_bytes` | 复制的源包数、发出的总份数、总字节 |
+| `mcast_delivered` | 入站复制并投递到 TUN 的包数 |
+| `mcast_local_limited` / `mcast_peer_limited` | 被本地限速、peer 限速丢弃的包数 |
+| `mcast_fanout_capped` | 因 `max_fanout` 被截断的帧数 |
+| `mcast_skipped_control` | 未复制的 IGMP/MLD/NDP 包数 |
+| `mcast_no_recipients` | 没有任何已连接 peer 可发的帧数 |
+
+- `/v1/status` 增加 `multicast` 段：配置、本机组列表、远端订阅（组到节点列表）、上面的计数。
+- `/metrics` 增加 `stellaris_mcast_*`。
+- CLI 加 `stellaris mcast list`，Web UI 加一张小表。这两项可选。
+
+## 12. 时序示例
+
+节点 A 上的应用加入 239.1.1.1：
+
+```text
+A 的应用 join → A 内核发 IGMP 报告 → A 的 TUN → A agent 更新 local 表
+  → version+1 → A 立即发布 LSA（带 mcast）→ B、C 验签后更新 remote 表
+A 的应用发往 239.1.1.1 → A agent：ACL / QoS / 本地限速 → recipients = [C]
+  → C agent：peer 限速 / ACL / QoS → C 的 TUN → C 内核投给已加入的 socket
+```
+
+## 13. 改造清单
+
+| 模块 / 文件 | 改动 | 阶段 |
+|---|---|---|
+| `crates/stellaris-types/src/config.rs` | `MulticastConfig`、`Config.multicast`、`validate()` | MVP |
+| `crates/stellaris-agent/src/multicast.rs`（新） | `MulticastTable`、`Recipients`、令牌桶 | MVP（全量）/ 增强 |
+| `crates/stellaris-agent/src/wire.rs` | `Destination`、`classify`、`is_membership_control`、ICMP 护栏 | MVP |
+| `crates/stellaris-agent/src/wire.rs` | `membership_changes`、`igmp_general_query` | 增强 |
+| `crates/stellaris-agent/src/peers.rs` | `connected_snapshot()` 带版本号 | MVP |
+| `crates/stellaris-agent/src/dataplane.rs` | `OutboundDecision`、`EgressFrame.next`、`egress_worker` 展开、`outbound_loop`、`decide_inbound_inner`、`FLAG_REPLICATED` | MVP |
+| `crates/stellaris-agent/src/dataplane.rs` | 查询器定时注入 | 增强 |
+| `crates/stellaris-agent/src/lib.rs` | `AgentState.multicast` | MVP |
+| `crates/stellaris-agent/src/stats.rs`、`api.rs` | 计数、`/v1/status`、`/metrics` | MVP / 增强 |
+| `crates/stellaris-agent/src/policy.rs` | `Bucket` 改为 `pub(crate)` | 增强 |
+| `crates/stellaris-linkstate/src/lib.rs` | `Lsa.mcast` | 增强 |
+| `crates/stellaris-agent/src/link_state.rs` | `local_lsa` 填充、`publish` / `on_down` 更新订阅表、`version` 触发发布 | 增强 |
+| `crates/stellaris-agent/src/control_client.rs` | `local_lsa` 填充、版本变化立即上报、`apply_members` 更新订阅表 | 增强 |
+| `crates/stellaris-agent/src/controller.rs`、`controller_model.rs` | `MemberView.mcast` 并从 LSA 填充 | 增强 |
+| `crates/stellaris-cli`、`static/index.html` | `mcast list`、组播表（可选） | 增强 |
+| `scripts/test-netns-multicast.sh`（新） | 集成测试 | MVP / 增强 |
+
+## 14. 测试
+
+### 14.1 单元测试
+
+沿用 `dataplane.rs` 现有测试的写法。`decide_inbound` 已经是不依赖 TUN 的纯函数。
+
+- **wire**：`classify` 的完整判定表；IGMPv2/v3、MLDv1/v2 的 Join 和 Leave 解析；截断输入返回 `None`；`icmp_*` 对组播目的返回 `None`；注入的 IGMP 查询校验和正确。
+- **出站**：子网广播和 255.255.255.255 复制给所有已连接 peer 且排除自己；未连接的 peer 不在列表里；组播在无订阅者时泛洪、有订阅者时只给订阅者；`max_fanout` 截断且直连优先；ACL 拒绝 `224.0.0.0/4` 后不复制；QoS 的 DSCP 在每一份上都生效、限速后不复制；IGMP 报告更新 `local` 表且不被复制；IPv6 组播复制、solicited-node 的 NS 不复制。
+- **入站**：广播直接 `Deliver`；ACL 拒绝时是 `Drop` 且不发 ICMP；超大的组播包不产生 PTB；组播永远不进 transit。
+- **multicast**：peer 限速在 burst 之后开始丢；`recipients()` 的三条规则。
+- **LSA**：`local_lsa` 带上排序去重后的组；`lsa_auth` 的篡改测试覆盖 `mcast` 字段；空订阅的 LSA 与旧格式签名一致。
+- **controller_model**：`ApplyLsa` 后快照的 `MemberView.mcast` 正确。
+- **config**：`[multicast]` 的默认值和校验。
+
+### 14.2 集成测试
+
+新增 `scripts/test-netns-multicast.sh`，照 `scripts/test-linux-netns-3node.sh` 的骨架（三个 netns，veth 互联，static 模式，`routing.link_state = true`）。收发用 `socat` 或 python 的 UDP socket。
+
+| 用例 | 期望 |
+|---|---|
+| a 发 255.255.255.255:9999 | b、c 各收到 1 份 |
+| a 执行 `ping6 ff02::1` | 收到 b、c 各一个应答 |
+| b 加入 239.130.0.5，等 LSA 同步后 a 往该组发 | b 的 `mcast_delivered` 增长，c 的不增长 |
+| 同上，`snooping = false` | b、c 都增长 |
+| a 上 ACL 拒绝 `224.0.0.0/4` 出站 | b 收不到，`acl_denied` 增长，a 上抓不到 ICMP |
+| a 的 `local_rate_pps = 50`，发 200 pps 持续 2 秒 | b 收到的份数接近 100 加 burst |
+| b 大量发送 | a 的 `mcast_peer_limited` 增长 |
+| 停掉 c 后 a 发广播 | 不出现报错风暴，`mcast_no_recipients` 或发送失败计数符合预期 |
+| 重启 b 的 agent | 查询器注入后 b 的 `local` 表恢复 |
+| 单播 ping | 仍然正常（回归） |
+
+## 15. 实施顺序与工作量
+
+| 阶段 | 内容 | 人日 |
+|---|---|---|
+| MVP | §4 分类和 ICMP 护栏，§6 出站（含本地限速），§7 入站，`EgressFrame` 展开，§3 配置，计数，对应单测，脚本用例 1、2、5、6、8、10 | 2–3 |
+| 增强 | §8 侦听和查询，§9 LSA 同步和 `MemberView`，§10 peer 限速，`/v1/status`，剩余单测和脚本用例 | 再加 3–4 |
+
+先把 MVP 做完并跑通 netns 脚本，再加订阅表。增强只改 `recipients()` 的返回值，其余路径不动。
+
+## 16. 待决策
+
+1. **默认开还是关。** 默认开并带保守限速，升级后的存量部署会开始复制广播；安全敏感场景可以先关。
+2. **默认限速值。** 500 pps / 4 Mbps 对 mDNS 和游戏发现足够，组播视频流会被限，需要用 QoS 类或配置放开。
+3. **NDP 是否一律不复制。** 当前的判断是不复制：在 TUN 上 NA 回到 `fe80::` 不可达，复制过去也没用。如果以后要做 `fe80::` 端到端，可以给每个成员分配一个由 NodeId 派生的 `fe80::/128` 并写进凭据和 FIB，届时再打开。
+
+## 17. 已知限制
+
+- **只有直连 peer 能收到。** 中转节点后面的成员收不到复制。iroh 目前是全互联，所以影响小。
+- **应用不一定从 overlay 网卡发广播/组播。** 没绑定网卡的 socket 发 255.255.255.255 走默认路由网卡，发组播走组播路由，默认都不经过 TUN。mDNS 这类按网卡开 socket 的程序没问题；只发一次广播的游戏进不了 overlay。缓解办法是把 overlay 设成默认路由（`dataplane.allow_default_route` 加 exit node）。
+- **IPv6 组关系不老化**，见 §8.3。
+- **relay 路径上的复制会消耗 relay 带宽。** `relay_recipients = false` 可以关掉，代价是那些成员收不到广播。
+- **混版本需要整网升级**，见 §9.4。
+- **带 `peer` 的 ACL 规则对复制流量不生效**，见 §6。
+
+## 18. 结论
+
+**MVP 只动 `wire.rs` 和 `dataplane.rs` 的两个决策函数加一个队列类型，不需要改 wire 格式，也不需要 L2。**
+增强部分（侦听、LSA 同步、peer 限速）只替换“复制给谁”这一步的答案，其余路径不动。建议先落地 MVP 并用 netns 脚本验证，再决定增强的优先级。

@@ -664,6 +664,7 @@ examples/               # 示例 TOML
 | [IPAM-RECONFIG.md](IPAM-RECONFIG.md) | IPAM 地址热重配的设计与限制 |
 | [RELAY-FAILOVER.md](RELAY-FAILOVER.md) | relay 故障切换/多 relay 的规划与 TODO（未实施） |
 | [MULTI-NETWORK.md](MULTI-NETWORK.md) | 多网络隔离与单进程多网络设计 |
+| [MULTICAST.md](MULTICAST.md) | L3 广播/组播复制的设计（MVP、IGMP/MLD 侦听、订阅同步；未实施） |
 | [REAL-LAN-MDNS.md](REAL-LAN-MDNS.md) | 真实局域网 mDNS 验证记录 |
 | [OPENRAFT-HA.md](OPENRAFT-HA.md) | openraft controller HA 设计与实现记录 |
 | [examples/policy.toml](examples/policy.toml) | ACL/QoS 配置示例 |
