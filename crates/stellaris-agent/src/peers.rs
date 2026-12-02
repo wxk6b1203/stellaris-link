@@ -112,18 +112,24 @@ impl PeerRegistry {
             connected: Arc::new(RwLock::new(Arc::new(ConnectedSet::default()))),
             generation: Arc::new(AtomicU64::new(0)),
         };
-        registry.refresh_connected();
+        {
+            let guard = registry.inner.write().unwrap_or_else(|e| e.into_inner());
+            registry.refresh_connected(&guard);
+        }
         Ok(registry)
     }
 
-    /// Rebuild the cached connected set. Called after any registry mutation;
-    /// the connected set is small (one entry per connected peer) and changes
-    /// far less often than the dataplane consults it.
-    fn refresh_connected(&self) {
-        let mut peers: Vec<ConnectedPeer> = self
-            .inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
+    /// Rebuild the cached connected set from the registry contents in `guard`.
+    ///
+    /// `guard` is the `inner` write guard of the mutation that leads here and
+    /// must still be held: if a mutation released it before refreshing, two
+    /// overlapping mutations could each read the other's half-finished state
+    /// and install an older view over a newer one, leaving a freshly connected
+    /// peer out of the snapshot until some later mutation. The lock order is
+    /// always inner -> connected; `connected_snapshot()` only takes
+    /// `connected`.
+    fn refresh_connected(&self, guard: &HashMap<NodeId, PeerState>) {
+        let mut peers: Vec<ConnectedPeer> = guard
             .values()
             .filter(|peer| peer.connected)
             .map(|peer| ConnectedPeer {
@@ -151,9 +157,8 @@ impl PeerRegistry {
     /// was not configured/discovered locally, so /v1/peers and LSA views show
     /// the one-way connection.
     pub fn ensure_inbound(&self, node: NodeId) {
-        let changed = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            let missing = !guard.contains_key(&node);
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(&node) {
             guard.entry(node).or_insert_with(|| PeerState {
                 node_id: node,
                 name: format!("inbound-{}", node.short()),
@@ -169,32 +174,23 @@ impl PeerRegistry {
                 mtu: None,
                 path_changes: 0,
             });
-            missing
-        };
-        if changed {
-            self.refresh_connected();
+            self.refresh_connected(&guard);
         }
     }
 
     pub fn remove(&self, node: &NodeId) -> bool {
-        let removed = self
-            .inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(node)
-            .is_some();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let removed = guard.remove(node).is_some();
         if removed {
-            self.refresh_connected();
+            self.refresh_connected(&guard);
         }
         removed
     }
 
     pub fn upsert(&self, peer: PeerState) {
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer.node_id, peer);
-        self.refresh_connected();
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(peer.node_id, peer);
+        self.refresh_connected(&guard);
     }
 
     pub fn list(&self) -> Vec<PeerState> {
@@ -220,53 +216,48 @@ impl PeerRegistry {
         path_addr: Option<String>,
         path_count: usize,
     ) {
-        let changed = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            match guard.get_mut(node) {
-                Some(peer) => {
-                    // A relay-to-relay switch keeps `path == "relay"`; compare
-                    // the concrete address as well so the API and metrics
-                    // reflect it.
-                    if connected
-                        && path.is_some()
-                        && (peer.path != path || (peer.connected && peer.path_addr != path_addr))
-                    {
-                        peer.path_changes = peer.path_changes.saturating_add(1);
-                    }
-                    let changed =
-                        peer.connected != connected || peer.path != path || peer.mtu != mtu;
-                    peer.connected = connected;
-                    peer.path = path;
-                    peer.rtt_ms = rtt_ms;
-                    peer.mtu = mtu;
-                    peer.path_addr = path_addr;
-                    peer.path_count = path_count;
-                    changed
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let changed = match guard.get_mut(node) {
+            Some(peer) => {
+                // A relay-to-relay switch keeps `path == "relay"`; compare
+                // the concrete address as well so the API and metrics
+                // reflect it.
+                if connected
+                    && path.is_some()
+                    && (peer.path != path || (peer.connected && peer.path_addr != path_addr))
+                {
+                    peer.path_changes = peer.path_changes.saturating_add(1);
                 }
-                None => false,
+                let changed = peer.connected != connected || peer.path != path || peer.mtu != mtu;
+                peer.connected = connected;
+                peer.path = path;
+                peer.rtt_ms = rtt_ms;
+                peer.mtu = mtu;
+                peer.path_addr = path_addr;
+                peer.path_count = path_count;
+                changed
             }
+            None => false,
         };
         if changed {
-            self.refresh_connected();
+            self.refresh_connected(&guard);
         }
     }
 
     /// Update the overlay address of an existing peer; returns true if it
     /// changed.
     pub fn update_overlay(&self, node: &NodeId, ip: IpAddr) -> bool {
-        let changed = {
-            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-            if let Some(peer) = guard.get_mut(node)
-                && peer.overlay_ip != ip
-            {
-                peer.overlay_ip = ip;
-                true
-            } else {
-                false
-            }
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let changed = if let Some(peer) = guard.get_mut(node)
+            && peer.overlay_ip != ip
+        {
+            peer.overlay_ip = ip;
+            true
+        } else {
+            false
         };
         if changed {
-            self.refresh_connected();
+            self.refresh_connected(&guard);
         }
         changed
     }
@@ -286,30 +277,28 @@ mod tests {
     use super::*;
     use stellaris_types::Config;
 
-    #[test]
-    fn path_changes_count_selected_path_switches() {
+    const PEER_B: &str = "0202020202020202020202020202020202020202020202020202020202020202";
+    const PEER_C: &str = "0303030303030303030303030303030303030303030303030303030303030303";
+    const PEER_D: &str = "0404040404040404040404040404040404040404040404040404040404040404";
+
+    /// A registry built from `extra` TOML. The state directory is written
+    /// with forward slashes so the TOML also parses on Windows.
+    fn registry(extra: &str) -> PeerRegistry {
         let dir = std::env::temp_dir().join(format!("stellaris-peers-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.display().to_string().replace('\\', "/");
         let toml = format!(
-            r#"
-[node]
-name = "a"
-state_dir = "{}"
-overlay_ip = "10.7.0.1"
-[network]
-name = "demo"
-cidr = "10.7.0.0/16"
-[[peers]]
-name = "b"
-endpoint_id = "0202020202020202020202020202020202020202020202020202020202020202"
-overlay_ip = "10.7.0.2"
-"#,
-            dir.display()
+            "[node]\nname = \"a\"\nstate_dir = \"{state_dir}\"\noverlay_ip = \"10.7.0.1\"\n\n[network]\nname = \"demo\"\ncidr = \"10.7.0.0/16\"\n\n{extra}"
         );
-        let registry = PeerRegistry::from_config(&Config::from_toml(&toml).unwrap()).unwrap();
-        let node: NodeId = "0202020202020202020202020202020202020202020202020202020202020202"
-            .parse()
-            .unwrap();
+        PeerRegistry::from_config(&Config::from_toml(&toml).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn path_changes_count_selected_path_switches() {
+        let registry = registry(&format!(
+            "[[peers]]\nname = \"b\"\nendpoint_id = \"{PEER_B}\"\noverlay_ip = \"10.7.0.2\"\n"
+        ));
+        let node: NodeId = PEER_B.parse().unwrap();
         registry.mark(
             &node,
             true,
@@ -375,43 +364,14 @@ overlay_ip = "10.7.0.2"
 
     #[test]
     fn connected_snapshot_orders_direct_before_relay_and_tracks_changes() {
-        let dir =
-            std::env::temp_dir().join(format!("stellaris-peers-snapshot-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let toml = format!(
-            r#"
-[node]
-name = "a"
-state_dir = "{}"
-overlay_ip = "10.7.0.1"
-[network]
-name = "demo"
-cidr = "10.7.0.0/16"
-[[peers]]
-name = "b"
-endpoint_id = "0202020202020202020202020202020202020202020202020202020202020202"
-overlay_ip = "10.7.0.2"
-[[peers]]
-name = "c"
-endpoint_id = "0303030303030303030303030303030303030303030303030303030303030303"
-overlay_ip = "10.7.0.3"
-[[peers]]
-name = "d"
-endpoint_id = "0404040404040404040404040404040404040404040404040404040404040404"
-overlay_ip = "10.7.0.4"
-"#,
-            dir.display()
-        );
-        let registry = PeerRegistry::from_config(&Config::from_toml(&toml).unwrap()).unwrap();
-        let b: NodeId = "0202020202020202020202020202020202020202020202020202020202020202"
-            .parse()
-            .unwrap();
-        let c: NodeId = "0303030303030303030303030303030303030303030303030303030303030303"
-            .parse()
-            .unwrap();
-        let d: NodeId = "0404040404040404040404040404040404040404040404040404040404040404"
-            .parse()
-            .unwrap();
+        let registry = registry(&format!(
+            "[[peers]]\nname = \"b\"\nendpoint_id = \"{PEER_B}\"\noverlay_ip = \"10.7.0.2\"\n\
+             [[peers]]\nname = \"c\"\nendpoint_id = \"{PEER_C}\"\noverlay_ip = \"10.7.0.3\"\n\
+             [[peers]]\nname = \"d\"\nendpoint_id = \"{PEER_D}\"\noverlay_ip = \"10.7.0.4\"\n"
+        ));
+        let b: NodeId = PEER_B.parse().unwrap();
+        let c: NodeId = PEER_C.parse().unwrap();
+        let d: NodeId = PEER_D.parse().unwrap();
         assert!(registry.connected_snapshot().is_empty());
         registry.mark(&b, true, Some("relay".into()), Some(50), None, None, 1);
         registry.mark(&c, true, Some("direct".into()), Some(5), None, None, 1);
@@ -434,5 +394,53 @@ overlay_ip = "10.7.0.4"
         assert!(!snapshot.contains(&c));
         assert!(snapshot.generation() > generation);
         assert!(!registry.list().is_empty());
+    }
+
+    #[test]
+    fn concurrent_mutations_keep_the_connected_snapshot_current() {
+        // Every mutation refreshes the snapshot while it still holds the
+        // registry lock. Releasing the lock first would let two overlapping
+        // refreshes install an older view over a newer one.
+        let registry = Arc::new(PeerRegistry::default());
+        std::thread::scope(|scope| {
+            for thread in 0..8u8 {
+                let registry = &registry;
+                scope.spawn(move || {
+                    let nodes: Vec<NodeId> = (0..8u8)
+                        .map(|i| NodeId::new([thread * 8 + i + 1; 32]))
+                        .collect();
+                    for node in &nodes {
+                        registry.ensure_inbound(*node);
+                    }
+                    for round in 0..300u32 {
+                        let connected = round % 2 == 0;
+                        for node in &nodes {
+                            registry.mark(
+                                node,
+                                connected,
+                                Some("direct".into()),
+                                None,
+                                None,
+                                None,
+                                1,
+                            );
+                        }
+                    }
+                    for node in &nodes {
+                        registry.mark(node, true, Some("direct".into()), None, None, None, 1);
+                    }
+                });
+            }
+        });
+        let snapshot = registry.connected_snapshot();
+        let peers = registry.list();
+        assert_eq!(snapshot.len(), peers.len());
+        for peer in &peers {
+            assert!(
+                snapshot.contains(&peer.node_id),
+                "{} missing from the snapshot",
+                peer.name
+            );
+        }
     }
 }
