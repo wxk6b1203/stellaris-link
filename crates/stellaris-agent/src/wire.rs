@@ -195,7 +195,11 @@ pub fn is_membership_control(info: &PacketInfo, packet: &[u8]) -> bool {
     match info.protocol {
         2 => true,
         58 => upper_layer(packet).is_some_and(|layer| {
-            layer.protocol == 58
+            // Only the first fragment contains the ICMPv6 header. A
+            // non-first fragment's payload byte must not be mistaken for an
+            // MLD/NDP type (that would drop arbitrary large ICMPv6 data).
+            !is_non_first_fragment(&layer)
+                && layer.protocol == 58
                 && packet
                     .get(layer.offset)
                     .is_some_and(|kind| matches!(kind, 130..=136 | 143))
@@ -731,9 +735,9 @@ pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr, overlay: &IpNet) -
 struct UpperLayer {
     protocol: u8,
     offset: usize,
-    /// How far into the fragmented datagram this packet begins, in octets.
-    /// `Some(0)` is the first fragment; only that one opens with the
-    /// upper-layer header.
+    /// How far into the fragmented datagram this packet begins, in octets
+    /// (IPv6's 8-octet field units are normalized here). `Some(0)` is the
+    /// first fragment; only that one opens with the upper-layer header.
     fragment_offset: Option<u16>,
 }
 
@@ -787,7 +791,7 @@ fn upper_layer(packet: &[u8]) -> Option<UpperLayer> {
                             return None;
                         }
                         let field = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
-                        fragment_offset = Some(field >> 3);
+                        fragment_offset = Some(field & 0xfff8);
                         next = packet[offset];
                         offset += 8;
                     }
@@ -817,6 +821,12 @@ pub(crate) fn is_icmp_error(original: &[u8]) -> bool {
     let Some(layer) = upper_layer(original) else {
         return true;
     };
+    // Do not inspect the payload of a non-first fragment: it has no ICMP
+    // header, and generating an error for a fragment is not useful. Treat it
+    // as "do not answer" (true) rather than misclassifying payload bytes.
+    if is_non_first_fragment(&layer) {
+        return true;
+    }
     match layer.protocol {
         1 => matches!(original.get(layer.offset), Some(3 | 4 | 5 | 11 | 12)),
         58 => matches!(original.get(layer.offset), Some(1..=4)),
@@ -1346,11 +1356,18 @@ mod tests {
         packet[56..72].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
         let info = PacketInfo::parse(&packet).unwrap();
         assert_eq!(info.protocol, 58);
-        assert!(is_membership_control(&info, &packet));
         assert_eq!(
             membership_changes(&packet, &info),
             Some(Vec::new()),
             "payload bytes were taken for a group address"
+        );
+        assert!(
+            !is_membership_control(&info, &packet),
+            "non-first ICMPv6 payload was mistaken for membership control"
+        );
+        assert!(
+            is_icmp_error(&packet),
+            "non-first fragment must not be parsed for an ICMP error type"
         );
     }
 

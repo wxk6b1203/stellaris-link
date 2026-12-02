@@ -926,3 +926,72 @@ HA、leader kill、新 leader 选举和 surviving replica snapshot 全部通过�
 `test-raft-persistence.sh`、NAT44/NAT66、mDNS/UDP discovery 通过。
 `test-real-3host-ha.sh` 增加了 `CPORT/RPORT` 参数，已用 `CPORT=5761 RPORT=5762`
 在深圳 3 台主机上实际跑通（leader kill → 新 leader → surviving replica snapshot）。
+
+---
+
+## 14. 2026-12-02 P1/P2 修复回归与压测方案评估
+
+### 14.1 本轮修复
+
+| 问题 | 修复 |
+|---|---|
+| 逐接收方 ACL 的分片缓存只按 `src/dst/proto/id/direction` 建 key，多个 recipient 的 verdict 互相覆盖 | `FragmentKey` 加入 `peer`/`zone`；增加“两个 peer + 分片广播 + peer allowlist”单测 |
+| `is_membership_control` / `is_icmp_error` 仍把 IPv6 非首片载荷当 ICMP 头 | 非首片直接不解析：membership control 返回 false（作为数据处理），`is_icmp_error` 返回 true（不生成错误）；增加断言 |
+| `fragment_offset` 注释与实现不一致 | IPv6 分片偏移统一归一化为 octet（`field & 0xfff8`），注释同步 |
+| `multicast.snooping` 默认值变更没有用户可见说明 | 新增 [RELEASE-NOTES.md](RELEASE-NOTES.md)，说明默认从 true 改为 false 的兼容性原因和迁移方法 |
+
+验证：
+
+- macOS `cargo test --workspace`：**299 passed, 0 failed, 2 ignored**；
+- Linux `cargo test --workspace`：**300 passed, 0 failed, 2 ignored**；
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+- 临时 harness 复现修复前后：ACL 分片 `later A` 从 `Deny` 变为 `Allow`；非首片 `is_membership_control` 从 true 变为 false。
+
+### 14.2 Linux 功能回归
+
+在深圳新临时机（4 核 8 GB，x86_64）上用当前二进制（sha256
+`5f8af83e2395f1fd38ec83010cf30154f46b11f3e1f2365d26dac5a36a5c1743`）：
+
+| 测试 | 结果 |
+|---|---|
+| `scripts/test-netns-multicast.sh` | ✅ 广播/组播、snooping、未知组、IPv6、local/peer 限速、ACL、计数器 |
+| `scripts/test-netns-acl-reject.sh` | ✅ |
+| `scripts/test-netns-qos-runtime.sh` | ✅ |
+| `scripts/test-netns-reassembly.sh` | ✅ |
+| `scripts/test-netns-ipv6-mtu1280.sh` | ✅ 1 MiB IPv6 TCP |
+| `scripts/test-real-multicast.sh`（4 台深圳 VPC 主机） | ✅ 全部 15 项，含 2000B 分片广播、ACL、max_fanout、1200 MTU 节点 |
+
+### 14.3 压测方案评估与缩小版实测
+
+[STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 的方法论基本成立，但**按当前文档不能直接执行**：
+
+- §11 的脚本全部是“待实现”，没有 `scripts/stress/`；
+- 默认端口 `20001+`、controller `46000/46002` 不在本次安全组开放范围 `5689–6000`；
+- 方案要求 N=50 用 8 核/16 GB、N=100 用 16 核/16 GB、N=200 用 64 核/32 GB；
+  本次只有 4 核/8 GB，无法达到判定拐点；
+- controller 模式没有说明跨主机/跨地域的 NAT、安全组和 controller 端口；
+- 单节点加入用例需要先改所有 peer 并重启全网，测到的是“带 N+1 配置的冷启动 + 单节点启动”，不是动态加入；
+- `iptables -t nat -F` 会清掉主机上所有 NAT 规则，应使用独立链；
+- 采样会把控制机到 netns 的 API 流量计入 `p<i>` 的 tx，且只统计 agent 进程 CPU，不含内核 softirq；
+- 稳态前没有“所有 peer connected / FIB 稳定”判定，N=200 时 3 分钟可能不够。
+
+用临时 harness 在同机 netns 做了缩小版 P2P 稳态（ports 5701+，60s 采样）：
+
+| N | 每节点 CPU（核） | 每节点接收带宽 | 每节点接收 pps | 启动到全网 connected |
+|---|---|---|---|---|
+| 10 | 0.010–0.011 | 0.232–0.238 Mbps | 68–72 | 2s |
+| 20 | 0.028–0.031 | 1.532–1.552 Mbps | 225–231 | 5s |
+
+两个点拟合：带宽指数约 **2.7**（接近方案假设的 3），pps 指数约 **1.7**。
+N=30 在 4 核/8 GB 主机上 180s 内没有达到全网 connected，随后被清理；这说明
+4 核主机不适合方案的 N=25 单机阶段，与方案要求的 N=50 需要 8 核一致。
+
+实测还发现方案 §1 的 pps 预算偏低：方案给 N=10 的预期是 18 pps，实测约 70 pps；
+带宽 0.23 Mbps 与预期 0.2 Mbps 接近。N=20 实测 228 pps、1.54 Mbps，方案 N=25
+预期为 120 pps、2.6 Mbps，pps 偏差约 2 倍。需要把 QUIC/iroh 控制帧、LSA 逐邻居
+发送和 API 采样分开计数后再校准。
+
+**结论**：方案适合作为后续实施前的控制面基线设计，但目前不能直接产出 N=50/100
+的判定数据；应先实现 `scripts/stress/`、参数化端口/主机数、加 readiness gate 和
+API/内核 CPU 计量，再在 8 核以上主机上跑 N=50。此次只完成了 N=10/20 的 smoke
+baseline。

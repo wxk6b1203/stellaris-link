@@ -83,13 +83,18 @@ struct QosFragmentKey {
     id: u32,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
+#[derive(Debug, Clone, Eq, PartialEq, Hash)]
 struct FragmentKey {
     src: std::net::IpAddr,
     dst: std::net::IpAddr,
     protocol: u8,
     id: u32,
     direction: AclDirection,
+    /// Per-recipient ACL rules depend on both the peer and its zone. Keep
+    /// them in the key so a verdict computed for one replicated recipient is
+    /// never reused for another.
+    peer: Option<stellaris_types::NodeId>,
+    zone: Option<String>,
 }
 
 const FRAGMENT_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -246,6 +251,8 @@ impl Policy {
                 protocol: info.protocol,
                 id: frag.id,
                 direction,
+                peer,
+                zone: zone.map(str::to_owned),
             };
             let mut cache = self
                 .fragment_cache
@@ -272,6 +279,8 @@ impl Policy {
                 protocol: info.protocol,
                 id: frag.id,
                 direction,
+                peer,
+                zone: zone.map(str::to_owned),
             };
             let mut cache = self
                 .fragment_cache
@@ -709,6 +718,73 @@ mod validation_tests {
             assert!(error.contains(field), "{field}: {error}");
         }
     }
+    #[test]
+    fn per_peer_acl_verdict_is_not_shared_across_recipients() {
+        use stellaris_types::{AclConfig, AclRule};
+        let allowed = crate::NodeId::new([7u8; 32]);
+        let denied = crate::NodeId::new([8u8; 32]);
+        let acl = AclConfig {
+            default_action: AclAction::Deny,
+            rules: vec![AclRule {
+                name: "allow-one-recipient".into(),
+                action: AclAction::Allow,
+                direction: AclDirection::Outbound,
+                priority: 10,
+                src: None,
+                dst: None,
+                protocol: None,
+                src_port: None,
+                dst_port: None,
+                peer: Some(allowed),
+                zone: None,
+            }],
+            ..Default::default()
+        };
+        let policy = Policy::from_config(acl, QosConfig::default());
+        let first = PacketInfo {
+            src: "10.7.0.1".parse().unwrap(),
+            dst: "255.255.255.255".parse().unwrap(),
+            ttl: 64,
+            protocol: 17,
+            src_port: Some(4000),
+            dst_port: Some(9999),
+            fragment: Some(crate::wire::FragmentInfo {
+                id: 9,
+                offset: 0,
+                more: true,
+            }),
+        };
+        let later = PacketInfo {
+            fragment: Some(crate::wire::FragmentInfo {
+                id: 9,
+                offset: 100,
+                more: false,
+            }),
+            src_port: None,
+            dst_port: None,
+            ..first
+        };
+        assert!(matches!(
+            policy.check(AclDirection::Outbound, &first, Some(allowed), None),
+            AclVerdict::Allow
+        ));
+        assert!(matches!(
+            policy.check(AclDirection::Outbound, &first, Some(denied), None),
+            AclVerdict::Deny(_)
+        ));
+        assert!(
+            matches!(
+                policy.check(AclDirection::Outbound, &later, Some(allowed), None),
+                AclVerdict::Allow
+            ),
+            "later fragment reused the other recipient's ACL verdict"
+        );
+        assert!(matches!(
+            policy.check(AclDirection::Outbound, &later, Some(denied), None),
+            AclVerdict::Deny(_)
+        ));
+    }
+
     #[test]
     fn qos_class_is_stable_across_fragments() {
         let cfg: QosConfig = toml::from_str(
