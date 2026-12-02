@@ -666,6 +666,8 @@ examples/               # 示例 TOML
 | [RELAY-FAILOVER.md](RELAY-FAILOVER.md) | relay 故障切换/多 relay 的规划与 TODO（未实施） |
 | [MULTI-NETWORK.md](MULTI-NETWORK.md) | 多网络隔离与单进程多网络设计 |
 | [MULTICAST.md](MULTICAST.md) | L3 广播/组播复制：设计、实施评审、IGMP/MLD 侦听、订阅同步、测试结果 |
+| [CONTROL-PLANE-SCALING.md](CONTROL-PLANE-SCALING.md) | 控制面扩展性设计：LSA 按内容洪泛与水平分离、快照瘦身、按 generation 条件拉取（未实施） |
+| [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) | 控制面压测方案（ip netns，不用 Docker）：环境、拓扑、用例、判定标准 |
 | [REAL-LAN-MDNS.md](REAL-LAN-MDNS.md) | 真实局域网 mDNS 验证记录 |
 | [OPENRAFT-HA.md](OPENRAFT-HA.md) | openraft controller HA 设计与实现记录 |
 | [examples/policy.toml](examples/policy.toml) | ACL/QoS 配置示例 |
