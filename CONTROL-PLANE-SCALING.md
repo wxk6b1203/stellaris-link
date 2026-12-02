@@ -1,6 +1,6 @@
 # 控制面扩展性设计：LSA 洪泛、快照体积与条件拉取
 
-> 状态：**设计稿，未实施**。压测与验收按 [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 执行。
+> 状态：**设计稿，未实施**。压测与验收按 [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 执行；2026-12-02 评审修订见 §13。
 > 关联：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[ADVANCED-ROUTING.md](ADVANCED-ROUTING.md)、[OPENRAFT-HA.md](OPENRAFT-HA.md)、[MULTICAST.md](MULTICAST.md)
 
 ## 0. 结论
@@ -380,3 +380,182 @@ controller 模式：
 4. **`routes` 里的 `via`**：现在是 64 字符的 NodeId，改成成员数组的下标可以在 N=200 时再省约 13 KB。可以后做。
 5. **metric 抑制的参数**：2 与 25% 的阈值、30 秒的保持时间。
 6. **是否需要进一步压缩 LSA**：LSA 仍然带全部邻居，一次拓扑变化的代价是 O(N³) 字节。要上千节点，需要二进制编码或分区洪泛，那是另一个设计。
+
+---
+
+## 13. 2026-12-02 评审修订：controller 路径的缓存缺口
+
+### 13.1 结论
+
+原方案的方向正确：去掉未消费的 `links`、按 generation 条件拉取、内容不变不写 Raft，
+可以把 **稳态带宽和 Raft 写入** 从 N³ 降到接近 O(N)/接近零。
+
+但**按当前文档直接实现，controller 仍不能达到预期的节点数**，原因是 §4/§5 只改了
+“线上快照结构”和“是否返回 304”，没有改 controller 每次请求的内部工作：
+
+| 当前/方案隐含的每请求工作 | 位置 | 后果 |
+|---|---|---|
+| `snapshot_current()` 调用 `store.model().await`，返回完整 `ControllerModel` 的 clone | `controller.rs:775`、`controller_raft.rs:791` | 即使返回 304，也要 clone 含全部 LSA（含 links）的模型；N=200、100 req/s 时每秒搬运数百 MB，N=1000 时不可接受 |
+| `snapshot_from_model()` 对每个请求调用 `model.routes(local)` | `controller.rs:798` | 每次新建 `LinkStateDb`、clone/apply 全部 LSA 再跑 SPF；这是控制器 CPU 的主要 O(N²) 来源 |
+| 每个请求重新构造 `members_from_model`、clone `routes`、计算 HMAC/Ed25519 | `controller.rs:798-850` | 304 命中前已经付出大部分 CPU 和内存分配 |
+| `/v1/manifest` 每 10 秒走 `store.model().await` + `manifest_from_model` | `controller.rs:1191` | 同上，且 manifest 没有条件请求 |
+| 条件请求仍逐次 `ensure_linearizable(ReadIndex)`（方案 A） | `controller.rs:789`、`controller.rs:2456` | N/2 次 ReadIndex/s，N=200 是 100/s，N=1000 是 500/s；成本未测 |
+
+因此 `SnapshotV2` 的 66 KB 只是**响应体**变小；如果 controller 仍然每请求 clone 模型、
+重建 routes、重新签名，CPU 不会随响应体线性下降，甚至可能在 304 路径上白做全部工作。
+这是当前方案最大的缺口。
+
+### 13.2 修订一：按 generation 预构建并缓存快照
+
+新增一个 `PreparedSnapshot`，以 `(epoch, generation)` 为键，在 generation 变化时
+**后台构建一次**，请求路径只读缓存：
+
+```rust
+struct PreparedSnapshot {
+    epoch: u64,
+    generation: u64,
+    members: Arc<[MemberViewV2]>,
+    revoked: Arc<[RevokedView]>,
+    // 每个成员自己的 routes；全量更新时一次算完
+    routes: HashMap<NodeId, Arc<[RouteEntry]>>,
+    // 可选：预先序列化/签名的 body，避免每请求 JSON + 签名
+    bodies: HashMap<NodeId, Arc<[u8]>>,
+}
+```
+
+请求路径：
+
+1. 鉴权；
+2. `linearize()`（或 lease read，见 §13.4）；
+3. `let prepared = state.prepared.load_full()`；
+4. 用 `(epoch, generation)` 生成 ETag；`If-None-Match` 命中直接 304；
+5. 否则返回该成员的预构建 body/签名。
+
+要求：
+
+- `StateMachineStore::model()` 改成返回 `Arc<ControllerModel>`（或 `ArcSwap`），
+  不能在请求路径 clone 整个模型；
+- `members_from_model`、routes、签名只在 generation 变化时做一次；
+- manifest 使用同一个 `PreparedSnapshot.members/revoked`，只更新
+  `issued_at/expires_at` 和签名，不再 clone model；
+- 老 v1 成员仍走旧的逐请求构建路径，直到升级；混版本期间不能指望新缓存降低老成员成本。
+
+### 13.3 修订二：路由不能在每个请求里重算，且当前 ECMP 本身是 O(N⁴)
+
+`ControllerModel::routes(local)` 当前每次构造 `LinkStateDb`、把所有 LSA（含 links）
+重新 apply 一遍，再对单个成员跑 SPF。方案 §4 只去掉**响应里的** links，内部仍有
+O(N²) 的 LSA/链路数据，不能在每个快照请求里重算。
+
+更严重的是，`LinkStateDb::compute_routes()` 调用的 `shortest_paths_ecmp()` 为了求
+等代价多下一跳，会对 local 的**每个邻居各跑一次 `distances()`**。全互联时 local 有
+N-1 个邻居，每次 Dijkstra 约 O(N²)，所以**单成员一次 routes 是 O(N³)**；如果每个
+成员都算，全部成员是 O(N⁴)。这与 §4 的“快照 O(N)”是两回事。
+
+用一个仅构造 `ControllerModel`（N 个 full-mesh LSA，无 prefix）的临时 benchmark
+测得调试构建下单次 `model.routes(local)`：
+
+| N | 单次 routes（debug） | 单次 routes（release） |
+|---|---|---|
+| 10 | 2.3 ms | 0.32 ms |
+| 50 | 99.7 ms | 14.2 ms |
+| 100 | 0.91 s | 115 ms |
+| 200 | 9.56 s | 1.30 s |
+
+（同一临时 benchmark，Linux/macOS 同架构；release 数字来自本机 release 构建。）
+
+即使 release 快约 7 倍，N=200 时每个成员一次仍要 1.3 秒；每个 generation 为
+N 个成员各算一次需要约 **260 秒**，更不可能每 2 秒为所有成员重建。N=100 时
+115 ms/成员，50 个成员每秒一轮就要约 **5.75 核**，也已经超过单 controller 的
+预算。**因此按当前实现，即使加了 §13.2 的 snapshot cache，v2/条件拉取也救不了
+controller 的 CPU。**
+
+修订要求：
+
+- 用**一次 Dijkstra 同时求 ECMP 的 first-hop 集合**（或等价的前驱集合算法），
+  把单成员从 O(N³) 降到 O(E log V)；
+- 每个 generation 只构建一次 `LinkStateDb`，所有成员共享同一份不可变图；
+- 若 N 更大，改为**全源最短路/批量**或客户端本地 SPF；不要为每个成员重复
+  Dijkstra。
+
+建议至少做到：
+
+- 每个 generation 只构建一次 `LinkStateDb`（或保留增量邻接表），然后为所有成员
+  各跑一次 SPF，结果放进 `PreparedSnapshot.routes`；
+- `routes` 按成员缓存，不在请求路径 clone 所有 LSA；
+- N ≤ 200 时，N 次 SPF 的结果是 O(N²) 条路由，可以接受；N 更大时改为
+  **路由增量** 或 **把拓扑交给成员本地算**。
+
+对于更大的 N，需要重新考虑“中心化下发每成员全量路由”：
+
+- 方案 A（当前 v2）：controller 下发每个成员约 O(N) 路由，一次 generation 变化
+  产生 O(N²) 路由体；N=200 约 13 MB，N=1000 约 330 MB；
+- 方案 B：下发紧凑的全局拓扑/链路表，成员本地 SPF；链路全互联时 O(N²) 字节，
+  但可只发变更；成员 CPU 换 controller CPU/带宽；
+- 方案 C：下发按 prefix 的增量路由（delta），只发变化的 prefix/nexthop；
+  适合拓扑稳定、局部变化的网络。
+
+不建议继续把“全量 links + 每请求 SPF”留在 controller 中心。
+
+### 13.4 修订三：ReadIndex 和请求频率
+
+方案 A（每个条件请求都 ReadIndex）零风险，但 N/2 次/s 的 ReadIndex 成本必须实测。
+如果压测显示它成为瓶颈，按以下顺序处理：
+
+1. 保留 ReadIndex，但 304 检查放在 ReadIndex 之后、**不 clone model/不建 routes**；
+2. 评估 openraft 的 lease read（或 leader lease + 有效期）是否满足一致性；满足则
+   对 304 使用 lease，全量快照仍 ReadIndex；
+3. 对 N 很大时使用 HTTP long-poll/iroh 控制流：成员发条件请求后等待 generation
+   变化，controller 推送变更，避免 N/2 次空轮询；
+4. 全量兜底（`snapshot_full_secs`）加随机抖动，避免所有成员同一秒拉全量。
+
+### 13.5 修订四：mcast 变化不要触发全网全量快照
+
+`MemberViewV2.mcast` 进入 generation 后，任意应用 join/leave 都会让所有成员
+generation 变化并拉全量快照。snooping 打开且组播频繁时，这会变成新的放大点。
+
+建议：
+
+- 把 `mcast` 订阅做独立版本/增量（例如 `mcast_generation` + 每成员订阅 delta），
+  或把它从主快照拆成独立小接口；
+- 至少不要把 `last_seq`（当前没有消费方）放进会频繁变化的快照字段。
+
+### 13.6 修订五：v1 成员和 P2P 仍会限制规模
+
+- 老成员不请求 v2，controller 仍要按 v1 的 O(N²) 快照服务；只要还有老成员，
+  controller 就仍受旧路径限制。升级策略必须明确“全部成员升级后才进入新容量模式”。
+- P2P 模式的稳态改善成立，但一次拓扑变化仍是 O(N³) 字节（方案自己也写了
+  N=200 约 800 MB）；N 到数百以上，拓扑变化本身就会打满网络。这不是 controller
+  缓存能解决的，需要摘要/增量或分区。
+- 全互联 iroh 的 N² 连接、每节点 `PeerState`/FIB 内存，仍是独立于本方案的规模上限。
+
+### 13.7 修订后的容量判断
+
+在补齐 §13.2/§13.3 的缓存后：
+
+| N | 判断 |
+|---|---|
+| 100–200 | 有机会达到；关键是 cache + 预计算 routes + 304 前不 clone/recompute；需实测 ReadIndex |
+| 300–500 | 需要路由增量/成员本地算、long-poll 或更低请求频率；单 controller 仍可能可用，但要压测 |
+| 1000+ | 单 controller + 每成员全量路由 + 全局 generation 不现实；需要区域 controller/分片、路由 delta、推送或客户端本地 SPF |
+
+**因此原方案“从约 100 提到数百”可以作为目标，但不能按当前 §4/§5 直接承诺
+N=200；必须增加 §13.2/§13.3 的缓存与路由预计算，否则 304 路径仍会 clone 模型和
+重建 SPF，CPU 不会真正下降。**
+
+### 13.8 建议的实施顺序调整
+
+原 §10 的顺序是 controller v2 → P2P；建议在 controller 阶段先加一个阶段 0.5：
+
+1. 在现有代码加 `PreparedSnapshot`、`Arc<ControllerModel>`、每 generation 的
+   routes cache，先不改线上格式；
+2. 用现有 v1 快照测 N=10/20/50，确认 304 命中时 controller CPU 接近零；
+3. 再上 v2/ETag/条件拉取；
+4. 最后做 mcast 独立版本、long-poll 或 delta。
+
+验收应增加：
+
+- `snapshot_not_modified` 命中时 `snapshot_build_micros` 不增长、`store.model`
+  不 clone；
+- N=200 时每成员全量快照的 controller CPU/带宽；
+- 同一 generation 下 N 个并发请求的 controller CPU；
+- 旧 v1 成员存在时的退化曲线。
