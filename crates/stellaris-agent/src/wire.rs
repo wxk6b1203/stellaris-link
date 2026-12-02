@@ -194,10 +194,10 @@ pub fn is_replicable_group(dst: IpAddr) -> bool {
 pub fn is_membership_control(info: &PacketInfo, packet: &[u8]) -> bool {
     match info.protocol {
         2 => true,
-        58 => transport_offset(packet).is_some_and(|(protocol, offset)| {
-            protocol == 58
+        58 => upper_layer(packet).is_some_and(|layer| {
+            layer.protocol == 58
                 && packet
-                    .get(offset)
+                    .get(layer.offset)
                     .is_some_and(|kind| matches!(kind, 130..=136 | 143))
         }),
         _ => false,
@@ -217,9 +217,19 @@ pub enum MembershipChange {
 /// returns `Some(vec![])`. Every access is bounds-checked; malformed records
 /// abort the whole parse instead of applying a partial update.
 pub fn membership_changes(packet: &[u8], info: &PacketInfo) -> Option<Vec<MembershipChange>> {
-    let (protocol, offset) = transport_offset(packet)?;
+    let UpperLayer {
+        protocol,
+        offset,
+        fragment_offset,
+    } = upper_layer(packet)?;
     if info.protocol != protocol {
         return None;
+    }
+    // A non-first fragment of a control packet carries no IGMP/MLD header.
+    // Its payload bytes must not be read as a report: that would advertise
+    // an arbitrary "group" taken from the middle of the datagram.
+    if fragment_offset.is_some_and(|offset| offset > 0) {
+        return Some(Vec::new());
     }
     let kind = *packet.get(offset)?;
     match (protocol, kind) {
@@ -568,27 +578,26 @@ fn recompute_ipv4_checksum(packet: &mut [u8]) {
 
 /// Clamp the TCP MSS option to the overlay MTU. Returns true if modified.
 pub fn clamp_tcp_mss(packet: &mut [u8], mtu: u16) -> bool {
+    let Some(layer) = upper_layer(packet) else {
+        return false;
+    };
+    // Only the first fragment opens with the TCP header. A non-first
+    // fragment's payload is mid-stream data; parsing it as a header could
+    // "find" an MSS option and rewrite payload bytes.
+    if layer.protocol != 6 || is_non_first_fragment(&layer) {
+        return false;
+    }
     match packet.first().map(|b| b >> 4) {
-        Some(4) if packet.len() >= 20 => {
-            let ihl = (packet[0] & 0x0f) as usize * 4;
-            if ihl < 20 || packet.len() < ihl + 20 || packet[9] != 6 {
-                return false;
-            }
+        Some(4) => {
             let max = mtu.saturating_sub(40);
-            clamp_tcp(packet, ihl, max, true)
+            clamp_tcp(packet, layer.offset, max, true)
         }
-        Some(6) if packet.len() >= 60 => {
-            // Follow IPv6 extension headers to the TCP header. The old check
-            // only accepted a bare IPv6 header and silently skipped MSS
-            // clamping for packets carrying Hop-by-Hop/Destination options.
-            let Some((6, offset)) = transport_offset(packet) else {
-                return false;
-            };
-            if packet.len() < offset + 20 {
-                return false;
-            }
+        Some(6) => {
+            // Follow IPv6 extension headers to the TCP header. Stopping at
+            // the fixed header would skip MSS clamping for packets carrying
+            // Hop-by-Hop/Destination options.
             let max = mtu.saturating_sub(60);
-            clamp_tcp(packet, offset, max, false)
+            clamp_tcp(packet, layer.offset, max, false)
         }
         _ => false,
     }
@@ -717,17 +726,38 @@ pub fn icmp_too_big(original: &[u8], mtu: u16, local: IpAddr, overlay: &IpNet) -
     }
 }
 
-/// Transport protocol and the offset of its first byte, walking IPv4 options
-/// and IPv6 extension headers.
-fn transport_offset(packet: &[u8]) -> Option<(u8, usize)> {
+/// Where the upper-layer payload starts, after IPv4 options or IPv6
+/// extension headers.
+struct UpperLayer {
+    protocol: u8,
+    offset: usize,
+    /// How far into the fragmented datagram this packet begins, in octets.
+    /// `Some(0)` is the first fragment; only that one opens with the
+    /// upper-layer header.
+    fragment_offset: Option<u16>,
+}
+
+fn upper_layer(packet: &[u8]) -> Option<UpperLayer> {
     match packet.first()? >> 4 {
         4 => {
+            if packet.len() < 20 {
+                return None;
+            }
             let ihl = usize::from(packet[0] & 0x0f) * 4;
-            (ihl >= 20 && packet.len() >= ihl).then_some((packet[9], ihl))
+            if ihl < 20 || packet.len() < ihl {
+                return None;
+            }
+            let fragment_offset = (u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff) * 8;
+            Some(UpperLayer {
+                protocol: packet[9],
+                offset: ihl,
+                fragment_offset: Some(fragment_offset),
+            })
         }
         6 if packet.len() >= 40 => {
             let mut next = packet[6];
             let mut offset = 40usize;
+            let mut fragment_offset = None;
             for _ in 0..8 {
                 match next {
                     0 | 43 | 60 => {
@@ -756,10 +786,18 @@ fn transport_offset(packet: &[u8]) -> Option<(u8, usize)> {
                         if packet.len() < offset + 8 {
                             return None;
                         }
+                        let field = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+                        fragment_offset = Some(field >> 3);
                         next = packet[offset];
                         offset += 8;
                     }
-                    _ => return Some((next, offset)),
+                    _ => {
+                        return Some(UpperLayer {
+                            protocol: next,
+                            offset,
+                            fragment_offset,
+                        });
+                    }
                 }
             }
             None
@@ -768,14 +806,20 @@ fn transport_offset(packet: &[u8]) -> Option<(u8, usize)> {
     }
 }
 
+/// True when the packet is anything other than the first fragment of a
+/// fragmented datagram: its payload is mid-stream data, not a header.
+fn is_non_first_fragment(layer: &UpperLayer) -> bool {
+    layer.fragment_offset.is_some_and(|offset| offset > 0)
+}
+
 /// True when the packet is itself an ICMP error (never answer those again).
 pub(crate) fn is_icmp_error(original: &[u8]) -> bool {
-    let Some((protocol, offset)) = transport_offset(original) else {
+    let Some(layer) = upper_layer(original) else {
         return true;
     };
-    match protocol {
-        1 => matches!(original.get(offset), Some(3 | 4 | 5 | 11 | 12)),
-        58 => matches!(original.get(offset), Some(1..=4)),
+    match layer.protocol {
+        1 => matches!(original.get(layer.offset), Some(3 | 4 | 5 | 11 | 12)),
+        58 => matches!(original.get(layer.offset), Some(1..=4)),
         _ => false,
     }
 }
@@ -1232,6 +1276,82 @@ mod tests {
         packet[70..72].copy_from_slice(&1460u16.to_be_bytes());
         assert!(clamp_tcp_mss(&mut packet, 1200));
         assert_eq!(u16::from_be_bytes([packet[70], packet[71]]), 1140);
+    }
+
+    /// Bytes that merely look like a TCP header with an MSS option.
+    fn fake_tcp_header(packet: &mut [u8], at: usize) {
+        packet[at + 12] = 6 << 4; // data offset 24
+        packet[at + 20] = 2; // MSS option
+        packet[at + 21] = 4;
+        packet[at + 22..at + 24].copy_from_slice(&1460u16.to_be_bytes());
+    }
+
+    #[test]
+    fn non_first_fragments_are_never_parsed_as_tcp() {
+        // IPv6: Fragment header with a non-zero offset, then "payload".
+        let mut v6 = vec![0u8; 40 + 8 + 24];
+        v6[0] = 0x60;
+        v6[6] = 44;
+        v6[40] = 6;
+        v6[42..44].copy_from_slice(&(8u16 << 3).to_be_bytes());
+        fake_tcp_header(&mut v6, 48);
+        let before = v6.clone();
+        assert!(!clamp_tcp_mss(&mut v6, 1200));
+        assert_eq!(v6, before, "non-first IPv6 fragment payload was rewritten");
+
+        // IPv4: protocol TCP with a non-zero fragment offset.
+        let mut v4 = vec![0u8; 20 + 24];
+        v4[0] = 0x45;
+        v4[6] = 0x00;
+        v4[7] = 0x40; // offset 8 units, no more fragments
+        v4[9] = 6;
+        fake_tcp_header(&mut v4, 20);
+        let before = v4.clone();
+        assert!(!clamp_tcp_mss(&mut v4, 1200));
+        assert_eq!(v4, before, "non-first IPv4 fragment payload was rewritten");
+    }
+
+    #[test]
+    fn first_fragments_are_still_clamped() {
+        // IPv4 first fragment (offset 0, more fragments follow).
+        let mut v4 = vec![0u8; 20 + 24];
+        v4[0] = 0x45;
+        v4[6] = 0x20; // more fragments
+        v4[9] = 6;
+        fake_tcp_header(&mut v4, 20);
+        assert!(clamp_tcp_mss(&mut v4, 1200));
+        assert_eq!(u16::from_be_bytes([v4[42], v4[43]]), 1160);
+
+        // IPv6 first fragment behind a Fragment header.
+        let mut v6 = vec![0u8; 40 + 8 + 24];
+        v6[0] = 0x60;
+        v6[6] = 44;
+        v6[40] = 6;
+        v6[42..44].copy_from_slice(&1u16.to_be_bytes()); // offset 0, M=1
+        fake_tcp_header(&mut v6, 48);
+        assert!(clamp_tcp_mss(&mut v6, 1200));
+        assert_eq!(u16::from_be_bytes([v6[70], v6[71]]), 1140);
+    }
+
+    #[test]
+    fn non_first_control_fragment_is_not_read_as_a_report() {
+        // A non-first fragment of an ICMPv6 datagram whose first payload byte
+        // happens to be the MLD "listener report" type.
+        let mut packet = vec![0u8; 40 + 8 + 24];
+        packet[0] = 0x60;
+        packet[6] = 44;
+        packet[40] = 58;
+        packet[42..44].copy_from_slice(&(8u16 << 3).to_be_bytes());
+        packet[48] = 131;
+        packet[56..72].copy_from_slice(&"ff02::fb".parse::<Ipv6Addr>().unwrap().octets());
+        let info = PacketInfo::parse(&packet).unwrap();
+        assert_eq!(info.protocol, 58);
+        assert!(is_membership_control(&info, &packet));
+        assert_eq!(
+            membership_changes(&packet, &info),
+            Some(Vec::new()),
+            "payload bytes were taken for a group address"
+        );
     }
 
     #[test]
