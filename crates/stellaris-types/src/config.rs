@@ -643,9 +643,16 @@ pub struct MulticastConfig {
     pub enabled: bool,
     /// Parse IGMP/MLD reports and advertise groups in the LSA. `false` is the
     /// MVP behaviour: every broadcast/multicast packet is sent to all peers.
-    #[serde(default = "default_true")]
+    ///
+    /// Off by default because it is a wire-format change: an LSA or controller
+    /// snapshot carrying subscriptions no longer verifies on agents older than
+    /// this field. Enable it only once every node in the network runs a
+    /// version that understands `mcast`.
+    #[serde(default)]
     pub snooping: bool,
-    /// Maximum copies per replicated frame; `0` means unlimited.
+    /// Maximum copies per replicated frame; `0` means unlimited. When more
+    /// peers are connected than this, the copies go to direct peers first and
+    /// then in NodeId order, so the same peers are left out every time.
     #[serde(default)]
     pub max_fanout: usize,
     /// Also copy to peers whose best path is a relay. Copying over a relay
@@ -678,7 +685,7 @@ impl Default for MulticastConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            snooping: true,
+            snooping: false,
             max_fanout: 0,
             relay_recipients: true,
             local_rate_pps: default_mcast_rate_pps(),
@@ -1920,17 +1927,18 @@ cidr = "10.7.0.0/16"
 "#;
         let config = Config::from_toml(base).unwrap();
         assert!(config.multicast.enabled);
-        assert!(config.multicast.snooping);
+        // Snooping changes the signed LSA/snapshot format, so it is opt-in.
+        assert!(!config.multicast.snooping);
         assert_eq!(config.multicast.local_rate_pps, 500);
         assert_eq!(config.multicast.local_rate_bps, 4_000_000);
         assert_eq!(config.multicast.query_interval_secs, 125);
         assert_eq!(config.multicast.max_groups, 64);
 
-        let disabled = format!(
+        let tuned = format!(
             "{base}
 [multicast]
 enabled = false
-snooping = false
+snooping = true
 max_fanout = 8
 relay_recipients = false
 local_rate_pps = 0
@@ -1938,9 +1946,9 @@ peer_rate_bps = 0
 querier = false
 "
         );
-        let config = Config::from_toml(&disabled).unwrap();
+        let config = Config::from_toml(&tuned).unwrap();
         assert!(!config.multicast.enabled);
-        assert!(!config.multicast.snooping);
+        assert!(config.multicast.snooping);
         assert_eq!(config.multicast.max_fanout, 8);
         assert!(!config.multicast.relay_recipients);
         assert_eq!(config.multicast.local_rate_pps, 0);

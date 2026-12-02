@@ -811,7 +811,7 @@ previous_tokens = ["old"]
         let json = body_json(response).await;
         assert_eq!(json["network_name"], "demo");
         assert_eq!(json["multicast"]["enabled"], true);
-        assert_eq!(json["multicast"]["snooping"], true);
+        assert_eq!(json["multicast"]["snooping"], false);
         assert!(
             json["multicast"]["local_groups"]
                 .as_array()

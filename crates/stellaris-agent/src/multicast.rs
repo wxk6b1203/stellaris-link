@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use stellaris_types::{MulticastConfig, NodeId};
 use tokio::sync::watch;
 
-use crate::peers::ConnectedSet;
+use crate::peers::{ConnectedPeer, ConnectedSet};
 use crate::wire::{self, MembershipChange};
 
 /// Which peers should receive a replicated frame. `All` is used for broadcast
@@ -34,7 +34,15 @@ pub struct Selection {
 }
 
 impl Recipients {
-    pub fn resolve(&self, peers: &ConnectedSet, config: &MulticastConfig) -> Selection {
+    /// `allowed` is consulted for every candidate so that peer- and zone-scoped
+    /// rules can be applied to the copy that peer would receive. A rejected
+    /// peer does not consume a `max_fanout` slot.
+    pub fn resolve(
+        &self,
+        peers: &ConnectedSet,
+        config: &MulticastConfig,
+        mut allowed: impl FnMut(&ConnectedPeer) -> bool,
+    ) -> Selection {
         let wanted: Option<HashSet<NodeId>> = match self {
             Self::All => None,
             Self::Some(nodes) => Some(nodes.iter().copied().collect()),
@@ -48,6 +56,7 @@ impl Recipients {
                     .as_ref()
                     .is_none_or(|wanted| wanted.contains(&peer.node))
             })
+            .filter(|peer| allowed(peer))
             .map(|peer| peer.node)
             .collect();
         let capped = config.max_fanout > 0 && nodes.len() > config.max_fanout;
@@ -76,10 +85,9 @@ impl Bucket {
         }
     }
 
-    fn allow(&mut self, rate: f64, capacity: f64, cost: f64) -> bool {
-        if rate <= 0.0 {
-            return true;
-        }
+    /// Refill to now and report whether `cost` fits. Deducting is a separate
+    /// step so that a rejection by the other bucket leaves this one untouched.
+    fn fits(&mut self, rate: f64, capacity: f64, cost: f64) -> bool {
         let capacity = capacity.max(cost).max(1.0);
         if !self.started {
             self.tokens = capacity;
@@ -89,11 +97,11 @@ impl Bucket {
         let elapsed = now.duration_since(self.last).as_secs_f64();
         self.tokens = (self.tokens + elapsed * rate).min(capacity);
         self.last = now;
-        if self.tokens < cost {
-            return false;
-        }
+        self.tokens >= cost
+    }
+
+    fn deduct(&mut self, cost: f64) {
         self.tokens -= cost;
-        true
     }
 }
 
@@ -111,14 +119,20 @@ impl Limiter {
         }
     }
 
-    /// Both the packet and byte bucket must pass. A zero rate disables that
-    /// dimension (0 = unlimited, matching the config docs).
+    /// Both the packet and the byte bucket must pass, and neither is charged
+    /// unless both do. A zero rate disables that dimension (0 = unlimited,
+    /// matching the config docs).
     fn allow(&mut self, len: usize, pps: u32, bps: u64) -> bool {
-        if pps > 0 && !self.packets.allow(f64::from(pps), f64::from(pps), 1.0) {
+        let packets_fit = pps == 0 || self.packets.fits(f64::from(pps), f64::from(pps), 1.0);
+        let bytes_fit = bps == 0 || self.bytes.fits(bps as f64, bps as f64, len as f64);
+        if !(packets_fit && bytes_fit) {
             return false;
         }
-        if bps > 0 && !self.bytes.allow(bps as f64, bps as f64, len as f64) {
-            return false;
+        if pps > 0 {
+            self.packets.deduct(1.0);
+        }
+        if bps > 0 {
+            self.bytes.deduct(len as f64);
         }
         true
     }
@@ -175,8 +189,13 @@ impl MulticastTable {
         });
     }
 
-    /// Apply membership reports captured from the local TUN.
+    /// Apply membership reports captured from the local TUN. With snooping off
+    /// nothing is recorded, so the LSA never carries subscriptions and stays
+    /// byte-identical to the format older agents can verify.
     pub fn apply_local(&self, changes: &[MembershipChange]) {
+        if !self.config.snooping {
+            return;
+        }
         let changed = {
             let mut local = self.local.write().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
@@ -351,8 +370,11 @@ impl MulticastTable {
             limiter
                 .limiter
                 .allow(len, self.config.peer_rate_pps, self.config.peer_rate_bps);
-        if limiters.len() > 512 {
-            let cutoff = now - Duration::from_secs(300);
+        // `checked_sub`: a host booted less than 300s ago has no such instant,
+        // and then every limiter is within the window anyway.
+        if limiters.len() > 512
+            && let Some(cutoff) = now.checked_sub(Duration::from_secs(300))
+        {
             limiters.retain(|_, limiter| limiter.last_seen >= cutoff);
         }
         allowed
@@ -362,7 +384,6 @@ impl MulticastTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peers::ConnectedPeer;
 
     fn node(n: u8) -> NodeId {
         NodeId::new([n; 32])
@@ -384,30 +405,35 @@ mod tests {
         }
     }
 
+    fn peer(n: u8, relay: bool, zone: Option<&str>) -> ConnectedPeer {
+        ConnectedPeer {
+            node: node(n),
+            overlay_ip: format!("10.7.0.{n}").parse().unwrap(),
+            relay,
+            mtu: Some(1400),
+            zone: zone.map(str::to_owned),
+        }
+    }
+
     fn peers() -> ConnectedSet {
         ConnectedSet::new(
             vec![
-                ConnectedPeer {
-                    node: node(2),
-                    overlay_ip: "10.7.0.2".parse().unwrap(),
-                    relay: false,
-                    mtu: Some(1400),
-                },
-                ConnectedPeer {
-                    node: node(3),
-                    overlay_ip: "10.7.0.3".parse().unwrap(),
-                    relay: false,
-                    mtu: Some(1400),
-                },
-                ConnectedPeer {
-                    node: node(4),
-                    overlay_ip: "10.7.0.4".parse().unwrap(),
-                    relay: true,
-                    mtu: Some(1400),
-                },
+                peer(2, false, None),
+                peer(3, false, None),
+                peer(4, true, None),
             ],
             1,
         )
+    }
+
+    #[test]
+    fn local_table_stays_empty_when_snooping_is_off() {
+        let mut config = config();
+        config.snooping = false;
+        let table = MulticastTable::new(config);
+        table.apply_local(&[MembershipChange::Join("239.1.1.1".parse().unwrap())]);
+        assert!(table.local_groups().is_empty());
+        assert_eq!(table.version(), 0, "no LSA republish for an ignored report");
     }
 
     #[test]
@@ -512,15 +538,49 @@ mod tests {
         let mut config = config();
         config.relay_recipients = false;
         config.max_fanout = 1;
-        let selection = Recipients::All.resolve(&peers(), &config);
+        let selection = Recipients::All.resolve(&peers(), &config, |_| true);
         assert_eq!(selection.nodes, vec![node(2)]);
         assert!(selection.capped);
 
         config.relay_recipients = true;
         config.max_fanout = 2;
-        let selection = Recipients::All.resolve(&peers(), &config);
+        let selection = Recipients::All.resolve(&peers(), &config, |_| true);
         assert_eq!(selection.nodes, vec![node(2), node(3)]);
         assert!(selection.capped);
+    }
+
+    #[test]
+    fn fanout_cap_always_keeps_the_same_direct_peers() {
+        // The order is stable on purpose, which also means the peers past the
+        // cap are left out on every frame, not just some of them.
+        let mut config = config();
+        config.max_fanout = 1;
+        for _ in 0..3 {
+            let selection = Recipients::All.resolve(&peers(), &config, |_| true);
+            assert_eq!(selection.nodes, vec![node(2)]);
+            assert!(selection.capped);
+        }
+    }
+
+    #[test]
+    fn rejected_peers_do_not_take_fanout_slots() {
+        let mut config = config();
+        config.max_fanout = 2;
+        let selection = Recipients::All.resolve(&peers(), &config, |peer| peer.node != node(2));
+        assert_eq!(selection.nodes, vec![node(3), node(4)]);
+        // node(3) and node(4) now fill the cap, and it is reported as reached.
+        assert!(!selection.capped);
+    }
+
+    #[test]
+    fn acl_predicate_sees_each_candidate_with_its_zone() {
+        let set = ConnectedSet::new(
+            vec![peer(2, false, Some("az-a")), peer(3, false, Some("az-b"))],
+            1,
+        );
+        let selection =
+            Recipients::All.resolve(&set, &config(), |peer| peer.zone.as_deref() != Some("az-b"));
+        assert_eq!(selection.nodes, vec![node(2)]);
     }
 
     #[test]
@@ -561,5 +621,22 @@ mod tests {
             assert!(table.local_allow(1000));
         }
         assert!(!table.local_allow(1000));
+    }
+
+    #[test]
+    fn byte_rejection_does_not_spend_a_packet_token() {
+        let mut config = config();
+        config.local_rate_pps = 2;
+        config.local_rate_bps = 1000;
+        let table = MulticastTable::new(config);
+        assert!(table.local_allow(1000)); // one packet and one second of bytes
+        // The byte bucket is empty; the packet bucket must still hold one.
+        assert!(!table.local_allow(1000));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            table.local_allow(1),
+            "the rejected call must not be charged"
+        );
+        assert!(!table.local_allow(1), "both packet tokens are now spent");
     }
 }

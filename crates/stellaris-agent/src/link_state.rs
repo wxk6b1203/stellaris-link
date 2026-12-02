@@ -642,11 +642,13 @@ zone = "az-b"
         let dir =
             std::env::temp_dir().join(format!("stellaris-ls-mcast-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Forward slashes keep the TOML valid on Windows as well.
+        let state_dir = dir.display().to_string().replace('\\', "/");
         let toml = format!(
             r#"
 [node]
 name = "a"
-state_dir = "{}"
+state_dir = "{state_dir}"
 overlay_ip = "10.7.0.1"
 
 [network]
@@ -655,8 +657,10 @@ cidr = "10.7.0.0/16"
 
 [routing]
 link_state = true
-"#,
-            dir.display()
+
+[multicast]
+snooping = true
+"#
         );
         let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
         state.multicast.apply_local(&[

@@ -1005,11 +1005,13 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("stellaris-snapshot-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Forward slashes keep the TOML valid on Windows as well.
+        let state_dir = dir.display().to_string().replace('\\', "/");
         let toml = format!(
             r#"
 [node]
 name = "m"
-state_dir = "{}"
+state_dir = "{state_dir}"
 overlay_ip = "10.7.0.2"
 
 [network]
@@ -1019,8 +1021,7 @@ cidr = "10.7.0.0/16"
 [control]
 url = "http://127.0.0.1:7800"
 {control}
-"#,
-            dir.display()
+"#
         );
         AgentState::build(Config::from_toml(&toml).unwrap()).unwrap()
     }
@@ -1307,7 +1308,8 @@ node_id = "{}"
 
     #[test]
     fn controller_members_sync_multicast_subscriptions() {
-        let state = agent("");
+        // Subscription sync only runs with snooping enabled (off by default).
+        let state = agent("[multicast]\nsnooping = true\n");
         let node = NodeId::new([5u8; 32]);
         let view = crate::controller::MemberView {
             node_id: node.to_string(),

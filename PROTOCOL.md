@@ -600,7 +600,7 @@ Member 每 2 秒拉 snapshot；generation 变化时把 `source=controller` 的�
 - `seq` 由 LSA origin 单调递增，重复/旧 LSA 丢弃；
 - 每 2s Ping/Pong；7s 无 Pong 认为 peer down，撤回本节点 LSA 中到该 peer 的 link 并重算路由。LSA 30s 未刷新即过期，controller/agent 都会清理；SPF 等代价下一跳会生成多条 RouteEntry，由 FIB 做 ECMP。
 - LSA link metric 由当前 RTT（`rtt_ms/10`，最小 1）加跨 zone penalty 得到，并每 5s 重新发布；LSA 可携带 `overlay_ip` 与 underlay `addrs`；收到未知 origin 的 LSA 后，节点自动加入 PeerRegistry 并建立 iroh 连接（seed 仍来自静态 `[[peers]]`）。
-- LSA 可携带 `mcast: [IpAddr]`（本机 IGMP/MLD 侦听到的组，排序去重，`max_groups` 截断；空数组不序列化）。订阅变化时 LSA 立即发布，而不是等 5s/10s 周期。该字段在 LSA 签名范围内；含非空 `mcast` 的 LSA 需要整网同版本验签，空订阅与旧格式逐字节兼容。
+- LSA 可携带 `mcast: [IpAddr]`（本机 IGMP/MLD 侦听到的组，排序去重，`max_groups` 截断；空数组不序列化）。订阅变化时 LSA 立即发布，而不是等 5s/10s 周期。该字段在 LSA 签名范围内：含非空 `mcast` 的 LSA/快照会被旧版本节点拒收（重序列化丢字段后验签不匹配），所以 `multicast.snooping` 默认关闭，只在整网升级后开启；未开启时 LSA 与旧格式逐字节兼容。
 
 当前 links/prefixes 来自静态 `[[peers]]` / `dataplane.advertise`；还没有动态邻居发现和 link-down 事件。
 

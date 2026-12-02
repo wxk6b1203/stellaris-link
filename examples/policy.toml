@@ -40,7 +40,10 @@ dst_port = 443
 # conservative defaults; disable it to restore drop-on-no-route behaviour.
 [multicast]
 enabled = true
-snooping = true
+# Snooping is opt-in: it adds subscriptions to LSAs and controller snapshots,
+# which nodes on an older version cannot verify. Enable it only after every
+# node has been upgraded.
+snooping = false
 max_fanout = 0
 relay_recipients = true
 local_rate_pps = 500

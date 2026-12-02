@@ -176,6 +176,13 @@ pub async fn start(
         .unwrap_or_else(|e| e.into_inner()) =
         Some(DataplaneHandle::new(tun_name.clone(), prefix_len, local_ip));
     if state.config.multicast.enabled {
+        if state.config.multicast.snooping {
+            warn!(
+                "multicast snooping is enabled: LSAs and controller snapshots will carry \
+                 subscriptions, which nodes running an older version reject; upgrade every \
+                 node before enabling it"
+            );
+        }
         spawn_multicast_link(dev.clone(), state.clone(), tun_name.clone());
         spawn_igmp_querier(dev.clone(), state.clone());
         spawn_multicast_maintenance(state.clone());
@@ -1106,6 +1113,14 @@ struct EgressFrame {
     sequence: u64,
 }
 
+impl EgressFrame {
+    /// Bytes this frame puts on the wire. A replicated frame is stored once
+    /// but sent once per recipient, so queue byte limits must see the copies.
+    fn wire_bytes(&self) -> usize {
+        self.frame.len() * self.next.nodes().len()
+    }
+}
+
 impl PartialEq for EgressFrame {
     fn eq(&self, other: &Self) -> bool {
         self.priority == other.priority && self.sequence == other.sequence
@@ -1155,7 +1170,7 @@ async fn egress_worker(
         let current = counts.get(&frame.priority).copied().unwrap_or(0);
         let full_priority = per_priority_depth.is_some_and(|cap| current >= cap);
         let current_bytes = byte_counts.get(&frame.priority).copied().unwrap_or(0);
-        let frame_bytes = frame.frame.len();
+        let frame_bytes = frame.wire_bytes();
         let full_priority_bytes =
             queue_bytes_per_priority.is_some_and(|cap| current_bytes + frame_bytes > cap);
         let full_bytes = queue_bytes.is_some_and(|cap| *queued_bytes + frame_bytes > cap);
@@ -1228,17 +1243,17 @@ async fn egress_worker(
                     *count = count.saturating_sub(1);
                 }
                 if let Some(bytes) = bytes_by_priority.get_mut(&frame.priority) {
-                    *bytes = bytes.saturating_sub(frame.frame.len());
+                    *bytes = bytes.saturating_sub(frame.wire_bytes());
                 }
                 if let Some(class) = frame.class {
                     if let Some(count) = by_class.get_mut(&class) {
                         *count = count.saturating_sub(1);
                     }
                     if let Some(bytes) = bytes_by_class.get_mut(&class) {
-                        *bytes = bytes.saturating_sub(frame.frame.len());
+                        *bytes = bytes.saturating_sub(frame.wire_bytes());
                     }
                 }
-                queued_bytes = queued_bytes.saturating_sub(frame.frame.len());
+                queued_bytes = queued_bytes.saturating_sub(frame.wire_bytes());
                 send_egress(&transport, &stats, frame).await;
             }
         }
@@ -1455,8 +1470,12 @@ fn route_outbound_priority(state: &AgentState, packet: &[u8]) -> Option<Outbound
     })
 }
 
-/// Replicate one locally originated broadcast/multicast packet. ACL and QoS see
-/// the source packet exactly once; every copy shares the same marked bytes.
+/// Replicate one locally originated broadcast/multicast packet. QoS sees the
+/// source packet exactly once; every copy shares the same marked bytes.
+///
+/// ACL is evaluated once per candidate recipient, with that peer's identity
+/// and zone, so a rule such as `peer = X` or `zone = Y` applies to the copy
+/// that peer would have received.
 fn replicate_outbound(
     state: &AgentState,
     info: &PacketInfo,
@@ -1474,20 +1493,41 @@ fn replicate_outbound(
     } else {
         AclDirection::Outbound
     };
+    let peers = state.peers.connected_snapshot();
     let policy = state.policy.read().unwrap_or_else(|e| e.into_inner());
-    if let AclVerdict::Deny(rule) = policy.check(direction, info, None, None) {
+    let mut denied = Vec::new();
+    let selection = state.multicast.recipients(group, &peers).resolve(
+        &peers,
+        &state.config.multicast,
+        |peer| match policy.check(direction, info, Some(peer.node), peer.zone.as_deref()) {
+            AclVerdict::Allow => true,
+            AclVerdict::Deny(rule) => {
+                denied.push((peer.node, rule));
+                false
+            }
+        },
+    );
+    if !denied.is_empty() {
         crate::stats::Stats::inc(&state.stats.acl_denied);
+        let denied_peers: Vec<String> = denied.iter().map(|(node, _)| node.short()).collect();
         tracing::warn!(
             target: "stellaris_audit",
             action = "deny",
             direction = "outbound",
-            rule = %rule,
+            rule = %denied[0].1,
             src = %info.src,
             dst = %info.dst,
             protocol = info.protocol,
-            peer = "-",
+            peer = %denied_peers.join(","),
             "acl denied replicated packet"
         );
+    }
+    if selection.nodes.is_empty() {
+        // ACL denials are counted above; this only covers "nobody is
+        // connected" (or every path is filtered out by configuration).
+        if denied.is_empty() {
+            crate::stats::Stats::inc(&state.stats.mcast_no_recipients);
+        }
         return None;
     }
     let priority = policy.qos_priority(info);
@@ -1504,17 +1544,8 @@ fn replicate_outbound(
         crate::stats::Stats::inc(&state.stats.mcast_local_limited);
         return None;
     }
-    let peers = state.peers.connected_snapshot();
-    let selection = state
-        .multicast
-        .recipients(group, &peers)
-        .resolve(&peers, &state.config.multicast);
     if selection.capped {
         crate::stats::Stats::inc(&state.stats.mcast_fanout_capped);
-    }
-    if selection.nodes.is_empty() {
-        crate::stats::Stats::inc(&state.stats.mcast_no_recipients);
-        return None;
     }
     crate::stats::Stats::inc(&state.stats.mcast_replicated);
     let mut header = MeshHeader::new(state.network, 64, flow_hash(info));
@@ -2032,11 +2063,13 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("stellaris-dataplane-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Forward slashes keep the TOML valid on Windows as well.
+        let state_dir = dir.display().to_string().replace('\\', "/");
         let toml = format!(
             r#"
 [node]
 name = "a"
-state_dir = "{}"
+state_dir = "{state_dir}"
 overlay_ip = "10.7.0.1"
 
 [network]
@@ -2057,10 +2090,51 @@ overlay_ip = "10.7.0.3"
 [[routes]]
 prefix = "10.8.0.0/16"
 via = "c"
+
+[multicast]
+snooping = true
 "#,
-            dir.display(),
             hex::encode([2u8; 32]),
             hex::encode([3u8; 32])
+        );
+        let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
+        mark_all_connected(&state);
+        state
+    }
+
+    /// Two connected peers (b, c) plus `extra` config appended. The state
+    /// directory is written with forward slashes so the TOML also parses on
+    /// Windows.
+    fn state_with(extra: &str) -> AgentState {
+        let dir =
+            std::env::temp_dir().join(format!("stellaris-mcast-acl-test-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.display().to_string().replace('\\', "/");
+        let toml = format!(
+            r#"
+[node]
+name = "a"
+state_dir = "{state_dir}"
+overlay_ip = "10.7.0.1"
+
+[network]
+name = "demo"
+cidr = "10.7.0.0/16"
+
+[[peers]]
+name = "b"
+endpoint_id = "{}"
+overlay_ip = "10.7.0.2"
+
+[[peers]]
+name = "c"
+endpoint_id = "{}"
+overlay_ip = "10.7.0.3"
+
+{extra}
+"#,
+            hex::encode([2u8; 32]),
+            hex::encode([3u8; 32]),
         );
         let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
         mark_all_connected(&state);
@@ -2326,38 +2400,9 @@ overlay_ip = "fd00::2"
 
     #[test]
     fn inbound_multicast_acl_denial_does_not_emit_icmp() {
-        let dir =
-            std::env::temp_dir().join(format!("stellaris-mcast-acl-test-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let toml = format!(
-            r#"
-[node]
-name = "a"
-state_dir = "{}"
-overlay_ip = "10.7.0.1"
-
-[network]
-name = "demo"
-cidr = "10.7.0.0/16"
-
-[acl]
-default_action = "allow"
-[[acl.rules]]
-name = "deny-mcast"
-action = "deny"
-direction = "inbound"
-dst = "239.1.1.1/32"
-
-[[peers]]
-name = "b"
-endpoint_id = "{}"
-overlay_ip = "10.7.0.2"
-"#,
-            dir.display(),
-            hex::encode([2u8; 32])
+        let state = state_with(
+            "[acl]\ndefault_action = \"allow\"\n[[acl.rules]]\nname = \"deny-mcast\"\naction = \"deny\"\ndirection = \"inbound\"\ndst = \"239.1.1.1/32\"\n",
         );
-        let state = AgentState::build(Config::from_toml(&toml).unwrap()).unwrap();
-        mark_all_connected(&state);
         let packet = v4([10, 7, 0, 2], [239, 1, 1, 1], 64);
         assert_eq!(
             decide_inbound(&state, node(2), &framed(&state, &packet, FLAG_REPLICATED)),
@@ -2370,6 +2415,87 @@ overlay_ip = "10.7.0.2"
                 .load(std::sync::atomic::Ordering::Relaxed),
             0
         );
+    }
+
+    fn counter(counter: &std::sync::atomic::AtomicU64) -> u64 {
+        counter.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn broadcast() -> Vec<u8> {
+        v4([10, 7, 0, 1], [255, 255, 255, 255], 64)
+    }
+
+    #[test]
+    fn outbound_acl_peer_rule_removes_only_that_recipient() {
+        let state = state_with(&format!(
+            "[acl]\ndefault_action = \"allow\"\n[[acl.rules]]\nname = \"not-c\"\naction = \"deny\"\ndirection = \"outbound\"\npeer = \"{}\"\n",
+            hex::encode([3u8; 32])
+        ));
+        match replicate(&state, &broadcast()) {
+            OutboundDecision::Replicate { recipients, .. } => {
+                assert_eq!(recipients, vec![node(2)], "c's copy must be dropped")
+            }
+            other => panic!("expected replicate, got {other:?}"),
+        }
+        assert_eq!(counter(&state.stats.acl_denied), 1);
+        assert_eq!(counter(&state.stats.mcast_no_recipients), 0);
+    }
+
+    #[test]
+    fn outbound_acl_zone_rule_removes_only_that_recipient() {
+        let state = state_with(&format!(
+            "[[peers]]\nname = \"d\"\nendpoint_id = \"{}\"\noverlay_ip = \"10.7.0.4\"\nzone = \"az-b\"\n\n[acl]\ndefault_action = \"allow\"\n[[acl.rules]]\nname = \"not-az-b\"\naction = \"deny\"\ndirection = \"outbound\"\nzone = \"az-b\"\n",
+            hex::encode([4u8; 32])
+        ));
+        match replicate(&state, &broadcast()) {
+            OutboundDecision::Replicate { recipients, .. } => {
+                assert_eq!(recipients, vec![node(2), node(3)])
+            }
+            other => panic!("expected replicate, got {other:?}"),
+        }
+        assert_eq!(counter(&state.stats.acl_denied), 1);
+    }
+
+    #[test]
+    fn outbound_acl_allow_rule_scoped_to_a_peer_keeps_only_that_copy() {
+        let state = state_with(&format!(
+            "[acl]\ndefault_action = \"deny\"\n[[acl.rules]]\nname = \"only-b\"\naction = \"allow\"\ndirection = \"outbound\"\npeer = \"{}\"\n",
+            hex::encode([2u8; 32])
+        ));
+        match replicate(&state, &broadcast()) {
+            OutboundDecision::Replicate { recipients, .. } => {
+                assert_eq!(recipients, vec![node(2)])
+            }
+            other => panic!("expected replicate, got {other:?}"),
+        }
+        assert_eq!(
+            counter(&state.stats.acl_denied),
+            1,
+            "c fell through to the default"
+        );
+    }
+
+    #[test]
+    fn outbound_acl_denying_the_group_drops_the_whole_packet() {
+        let state = state_with(
+            "[acl]\ndefault_action = \"allow\"\n[[acl.rules]]\nname = \"deny-mcast\"\naction = \"deny\"\ndirection = \"outbound\"\ndst = \"224.0.0.0/4\"\n",
+        );
+        let multicast = v4([10, 7, 0, 1], [239, 1, 1, 1], 64);
+        assert!(route_outbound_priority(&state, &multicast).is_none());
+        assert_eq!(
+            counter(&state.stats.acl_denied),
+            1,
+            "counted once per source packet, like a denied unicast packet"
+        );
+        assert_eq!(counter(&state.stats.mcast_no_recipients), 0);
+        // Broadcast is a different destination class and still replicates.
+        assert!(matches!(
+            replicate(&state, &broadcast()),
+            OutboundDecision::Replicate {
+                recipients,
+                ..
+            } if recipients == vec![node(2), node(3)]
+        ));
     }
 
     #[test]
@@ -2489,6 +2615,23 @@ overlay_ip = "10.7.0.1"
         assert_eq!(heap.pop().unwrap().priority, 10);
         assert_eq!(heap.pop().unwrap().priority, 5);
         assert_eq!(heap.pop().unwrap().priority, 0);
+    }
+
+    #[test]
+    fn replicated_frames_are_metered_per_copy() {
+        let single = EgressFrame {
+            next: Next::One(node(1)),
+            frame: Bytes::from_static(&[0u8; 100]),
+            priority: 0,
+            class: None,
+            sequence: 0,
+        };
+        assert_eq!(single.wire_bytes(), 100);
+        let replicated = EgressFrame {
+            next: Next::Many(vec![node(1), node(2), node(3)]),
+            ..single
+        };
+        assert_eq!(replicated.wire_bytes(), 300);
     }
 
     #[test]

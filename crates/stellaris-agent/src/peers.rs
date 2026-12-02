@@ -37,6 +37,8 @@ pub struct ConnectedPeer {
     pub overlay_ip: IpAddr,
     pub relay: bool,
     pub mtu: Option<u16>,
+    /// Zone of the peer, for zone-scoped ACL rules on replicated traffic.
+    pub zone: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,6 +139,7 @@ impl PeerRegistry {
                 overlay_ip: peer.overlay_ip,
                 relay: peer.path.as_deref() == Some("relay"),
                 mtu: peer.mtu,
+                zone: peer.zone.clone(),
             })
             .collect();
         peers.sort_by(|a, b| a.relay.cmp(&b.relay).then_with(|| a.node.cmp(&b.node)));

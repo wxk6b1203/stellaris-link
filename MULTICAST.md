@@ -46,8 +46,9 @@
 ```toml
 [multicast]
 enabled = true              # false = 完全恢复旧行为（广播/组播静默丢弃）
-snooping = true             # IGMP/MLD 侦听 + 订阅同步；false = MVP 行为，全量复制
-max_fanout = 0              # 每帧最多复制给多少个 peer；0 = 不限
+snooping = false            # IGMP/MLD 侦听 + 订阅同步；默认关。开启会改变 LSA/快照的签名内容，
+                            # 旧版本节点无法验签（§9.4），整网升级后再开。关闭 = MVP 行为，全量复制
+max_fanout = 0              # 每帧最多复制给多少个 peer；0 = 不限。超出的部分总是截掉同一批 peer（见下表）
 relay_recipients = true     # 是否复制给只有 relay 路径的 peer
 local_rate_pps = 500        # 本机发出的广播/组播限速；0 = 不限
 local_rate_bps = 4000000
@@ -61,8 +62,8 @@ max_groups = 64             # 每节点向 LSA 宣告的组数上限
 | 字段 | 说明 |
 |---|---|
 | `enabled` | 总开关。关闭时行为与现状一致 |
-| `snooping` | 关闭即 MVP：所有已连接 peer 都收到 |
-| `max_fanout` | 放大倍数的硬上限，和限速互补 |
+| `snooping` | 默认 `false`，即 MVP：所有已连接 peer 都收到。设为 `true` 后只发给有订阅者的节点，代价是 LSA 和 controller 快照开始携带订阅，旧版本节点会拒收；因此只在本功能上线且全部节点已升级后开启。未开启时 LSA 与旧格式逐字节兼容 |
+| `max_fanout` | 放大倍数的硬上限，和限速互补。候选 peer 按“直连优先、同路径按 NodeId”排好后截断，顺序固定，所以超过上限时每次被略过的都是同一批 peer（NodeId 较大的那些），不是轮转 |
 | `relay_recipients` | relay 路径上的复制会消耗 relay 带宽；关闭后这些成员收不到广播 |
 | `local_rate_*` | 约束本机应用泛洪广播时的放大倍数 |
 | `peer_rate_*` | 约束单个远端成员发来的复制流量 |
@@ -121,6 +122,8 @@ pub fn recipients(&self, group: Option<IpAddr>, peers: &PeerRegistry, cfg: &Mult
 
 `All` 和 `Some` 都按“直连路径优先、relay 路径排后、同路径按 NodeId 排序”排好，再按 `max_fanout` 截断。排序稳定是为了截断时总是同一批 peer。`relay_recipients = false` 时在排序后剔除 relay peer。
 
+出站复制还会给 `resolve()` 传一个“是否允许发给这个 peer”的判定（ACL，见 §6）；被 ACL 拒绝的候选不占 `max_fanout` 的名额。
+
 **性能：** `PeerRegistry::list()` 会克隆全部 `PeerState`，不能每个广播包调一次。给 `PeerRegistry` 增加带版本号的 `connected_snapshot() -> Arc<ConnectedSet>`，只在连接状态变化时重建，`recipients()` 复用它。
 
 `AgentState` 增加 `pub multicast: Arc<MulticastTable>`。
@@ -144,21 +147,23 @@ PacketInfo::parse
   → 是控制协议（IGMP/MLD/NDP）？  → mcast_skipped_control++，返回 None
   → classify == Unicast？         → 走原路径，不变
   → 广播/组播：
-      ACL    policy.check(Outbound 或 Forward, info, peer = None, zone = None)
-             拒绝 → 审计日志 + acl_denied++（复用现有代码）→ None
+      目标   recipients = multicast.recipients(group)
+      ACL    逐个候选 peer：policy.check(Outbound 或 Forward, info, peer = 该 peer, zone = 该 peer 的 zone)
+             被拒的 peer 从接收方里去掉；全部被拒 → 审计日志 + acl_denied++ → None
+             部分被拒 → 审计日志（列出被拒 peer）+ acl_denied++，其余照常复制
       QoS    policy.apply_qos(模板, Outbound) 一次
              RateLimited → qos_rate_limited++ → None
       限速   local_limiter.allow(len) → 否则 mcast_local_limited++ → None
-      目标   recipients = multicast.recipients(group)
       封装   frame = MeshHeader(flags |= FLAG_REPLICATED) + 模板
       → Replicate
 ```
 
 说明：
 
-- **ACL 的 `peer` 传 `None`。** 一条复制流对应 N 个 peer，无法对应单个 peer，所以带 `peer = X` 的规则对复制流量不生效。按 `dst` 前缀的规则（如 `dst = "224.0.0.0/4"`）现有的 `AclRule::matches` 直接支持，不需要改。
+- **ACL 按接收方逐个判定。** 每个“将要收到这份拷贝的 peer”都以自己的 NodeId 和 zone 过一遍完整规则，所以 `peer = X`、`zone = Y` 这类规则对复制流量同样生效：`deny peer = X` 只去掉 X 那一份，其余 peer 照常收到；默认拒绝加一条 `allow peer = X` 则只有 X 收到。没有任何 peer 匹配的规则（按 `dst` 前缀等）自然对每个候选都成立，等价于整包拒绝。审计日志每个源包最多记一条，`peer` 字段列出被拒的 peer；`acl_denied` 按源包计一次。
 - **QoS 只对模板做一次。** DSCP 标记和类令牌桶都按“源包”计一次，而不是按份数。各份拷贝共享同一个 `Bytes`。
 - **`Forward` 方向**与单播一致：源地址属于 `dataplane.advertise` 的包按 `Forward` 处理（子网网关转发 LAN 广播的场景）。
+- **先定接收方，再扣 QoS 和限速。** 没有任何合法接收方的包不消耗令牌。
 
 `outbound_loop`：`Replicate` 跳过 `outbound_ptb`，只入队**一个** `EgressFrame`。
 
@@ -168,7 +173,7 @@ PacketInfo::parse
 enum Next { One(NodeId), Many(SmallVec<[NodeId; 8]>) }
 ```
 
-`egress_worker` 出队时展开：`Many` 逐个 `transport.send`，失败按现有逻辑计数（`datagram_too_large` 等）。这样队列里一个广播只占一个槽位，按包数和字节数的队列上限不会被广播瞬间撑爆，单播不受影响。`IrohTransport::send` 内部没有真正的 await，N 次发送不会让 worker 长时间让出。
+`egress_worker` 出队时展开：`Many` 逐个 `transport.send`，失败按现有逻辑计数（`datagram_too_large` 等）。这样队列里一个广播只占一个槽位，按包数的队列上限不会被广播瞬间撑爆，单播不受影响。按字节数的上限则按实际份数计（`frame 长度 × 接收方数`），因为一份复制帧上线路时是 N 个报文。`IrohTransport::send` 内部没有真正的 await，N 次发送不会让 worker 长时间让出。
 
 ## 7. 入站投递（dataplane.rs）
 
@@ -200,7 +205,7 @@ pub enum MembershipChange { Join(IpAddr), Leave(IpAddr) }
 pub fn membership_changes(packet: &[u8], info: &PacketInfo) -> Option<Vec<MembershipChange>>;
 ```
 
-传输层偏移复用 `wire.rs` 现有的 `transport_offset()`。
+传输层偏移由 `wire.rs` 的 `upper_layer()` 给出：上层协议、它的起始偏移，以及分片偏移。**非首片分片不解析**：它的载荷是数据流的中间部分，不是 IGMP/MLD 头；把它当报告读会把任意字节当成组地址宣告出去。`is_membership_control()` 为真而偏移非零时返回空变更（照旧不复制）。
 
 | 协议 | 识别 | Join | Leave |
 |---|---|---|---|
@@ -249,7 +254,8 @@ pub mcast: Vec<IpAddr>,   // 排序、去重、最多 max_groups 个
 ### 9.4 校验与兼容
 
 - 收到的 `mcast` 只保留合法组播地址，超过 `max_groups` 的截断，其余忽略。
-- `skip_serializing_if` 让没有订阅的节点产生的 LSA 与旧格式逐字节相同，旧节点可以验签。有订阅的节点发出的 LSA 会被旧节点拒收（旧节点重新序列化时丢掉未知字段，验签不匹配）。需要整网同批升级。
+- `skip_serializing_if` 让没有订阅的节点产生的 LSA 与旧格式逐字节相同，旧节点可以验签。有订阅的节点发出的 LSA 会被旧节点拒收（旧节点重新序列化时丢掉未知字段，验签不匹配）。controller 模式更重：`MemberView.mcast` 在快照和 manifest 的签名范围内，只要有一个成员带订阅，所有旧版本成员都会拒绝整个快照。
+- **所以 `snooping` 默认关闭。** 关闭时 `apply_local` 不记录任何本机组，LSA 和快照永远不会带 `mcast`，新旧版本可以混跑（新节点照常泛洪复制）。只有确认整网都升级到支持 `mcast` 的版本之后才打开 `snooping`；打开时 agent 会在启动日志里给出一条 WARN。
 - 没开 `routing.link_state` 也没有 controller 的部署，订阅信息传不出去，自动退回“未知组泛洪”，也就是 MVP 行为。
 
 ## 10. 限速与风暴抑制
@@ -385,8 +391,8 @@ A 的应用发往 239.1.1.1 → A agent：ACL / QoS / 本地限速 → recipient
   NDP/链路本地单播路由；mDNS 这类“用组播回复”的协议不受影响。测试已改用 UDP
   `ff02::fb`。见 §19.2。
 - **relay 路径上的复制会消耗 relay 带宽。** `relay_recipients = false` 可以关掉，代价是那些成员收不到广播。
-- **混版本需要整网升级**，见 §9.4。
-- **带 `peer` 的 ACL 规则对复制流量不生效**，见 §6。
+- **开启 `snooping` 后不能混版本**，见 §9.4。默认关闭，未开启时与旧版本兼容；`enabled` 本身可以混版本（旧节点照旧丢弃广播/组播）。
+- **子网网关后面的主机进不来广播。** 内核不转发 255.255.255.255，所以 LAN 主机发的有限广播不会被网关送进 TUN，也就不会复制到 overlay；只有网关本机发出的广播会。LAN 游戏发现要经过网关时，这个场景不成立，需要每台主机自己跑 agent。定向广播（`bc_forwarding`）不在此列。
 
 ## 18. 结论
 
@@ -441,12 +447,12 @@ MeshHeader 长度。先在 `10.0.10.42`（Linux 5.15 x86_64）用独立 netns/TU
 
 ### 19.3 实际实现
 
-- `MulticastConfig` 默认 `enabled=true`、`snooping=true`、`querier=true`、
+- `MulticastConfig` 默认 `enabled=true`、`snooping=false`（见 §19.7）、`querier=true`、
   `max_fanout=0`、`relay_recipients=true`、500 pps/4 Mbps（本机与每 peer）、
   查询间隔 125s、`max_groups=64`；`query_interval_secs >= 10`、`max_groups > 0`。
-- 出站：`classify()` → ACL(`peer=None`) → QoS（整个源包标记/计数一次）→ 本机令牌桶 →
-  `recipients()` → 单个 `EgressFrame{Next::Many}`；队列按源包占一个槽位，出队时展开为
-  N 次发送。ICMP PTB/admin prohibited 对广播/组播直接返回 `None`。
+- 出站：`classify()` → `recipients()` 候选逐个过 ACL（peer/zone 生效）→ QoS（整个源包
+  标记/计数一次）→ 本机令牌桶 → 单个 `EgressFrame{Next::Many}`；队列按源包占一个槽位，
+  出队时展开为 N 次发送。ICMP PTB/admin prohibited 对广播/组播直接返回 `None`。
 - 入站：反欺骗 → 复制包单播目的丢弃 → 每 peer 限速 → ACL(Inbound) → QoS(Inbound) →
   投递 TUN；不 `too_big`、不 decrement TTL、不 MSS clamp、不进 transit。
 - 侦听：IGMPv2/v1、IGMPv3、MLDv1、MLDv2 记录解析（严格边界检查）；本机表带时间戳，
@@ -502,7 +508,7 @@ Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
 - 只有直连 peer 能收到复制；中转节点不二次复制。
 - IPv4 overlay + underlay MTU < 1296 时无 IPv6 组播（见 19.2.1）。
 - `ping6 ff02::1` 无应答（见 19.2.4）；mDNS 类组播回复正常。
-- 含非空 `mcast` 的 LSA/manifest 需要整网升级；空订阅与旧格式兼容。
+- 含非空 `mcast` 的 LSA/manifest 需要整网升级；空订阅与旧格式兼容，`snooping` 因此默认关闭（§19.7）。
 - 应用不把广播/组播路由到 TUN 时仍然收不到（设计 §17 已记录）。
 - macOS 数据面不支持 IP 组播；相关功能仅 Linux。
 - IPv6 组关系不老化；agent 重启会重建 TUN，应用需要重新 join。
@@ -513,3 +519,24 @@ Linux 测试机 `10.0.10.42`（Ubuntu 5.15，root/netns/TUN）：
 代码路径与设计基本一一对应；需要修正的是 IPv6 链路本地/MTU、IGMP 查询源和扩展头
 解析这几个“设计假设与 Linux 实际行为不一致”的点。修正后 MVP 与增强功能均已在真实
 Linux 内核上验证。
+
+### 19.7 合并前 review 修复（2026-12-02）
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | `clamp_tcp_mss` 跟随扩展头时会穿过 Fragment 头，把 IPv6 **非首片分片**的载荷当 TCP 头解析；载荷碰巧像带 MSS 选项的 TCP 头时改写 4 个字节（MSS + 校验和）。IPv4 分支一直有同样的隐患 | `wire.rs` 的头链遍历收敛为 `upper_layer()`，同时给出分片偏移；`clamp_tcp_mss` 对非首片直接返回 `false`（v4/v6）。`membership_changes()` 对非首片不再解析，避免把载荷中间的字节当成组地址宣告 |
+| 2 | `snooping` 默认开启，而带 `mcast` 的 LSA/快照在旧版本节点上验签失败：P2P 下旧节点丢弃该节点的 LSA，controller 模式下所有旧成员拒绝整个快照 | `snooping` 默认改为 `false`；`apply_local()` 在关闭时不记录任何组，保证 LSA 与旧格式逐字节一致。开启时启动日志给 WARN。测试脚本本来就显式配置了 `snooping`，不受默认值影响 |
+| 3 | `PeerRegistry` 各修改函数先释放 `inner` 写锁再刷新 `connected` 缓存，两次重叠的刷新可以让旧视图覆盖新视图，刚连上的 peer 因此收不到任何复制流量 | `refresh_connected(&guard)` 在持有 `inner` 写锁期间完成快照安装（锁序 inner → connected） |
+| 4 | 出站复制的 ACL 以 `peer = None` 判定，`peer`/`zone` 规则对复制流量不生效 | `Recipients::resolve()` 接受逐候选的判定；每个候选 peer 以自己的 NodeId 和 zone 过完整规则，被拒的不占 `max_fanout` 名额。`ConnectedPeer` 增加 `zone` |
+| 5 | `Limiter::allow` 包数桶先扣减、字节桶后拒绝，包数被多计 | 两个桶先判定后一起扣减 |
+| 6 | `peer_allow` 的 `Instant - Duration` 在运行时长不足 300s 时可能 panic | 改为 `checked_sub` |
+| 7 | 队列字节上限按一份计复制帧，fanout 大时被低估 | `EgressFrame::wire_bytes()` = 帧长 × 接收方数 |
+| 8 | `max_fanout` 的截断语义不明确 | 行为不变（固定顺序、同一批被略过），配置注释和 §3 写清 |
+| 9 | 子网网关后的 LAN 广播不在 §17 | 已补充 |
+
+验证（Windows，本机）：`cargo fmt --check` 通过；`cargo clippy -D warnings` 只剩既有的 `gateway.rs` 未使用导入。
+`cargo test --workspace` 从 116 通过 / 98 失败变为 159 通过 / 69 失败，新增和修改的单元测试全部通过；剩余 69 个失败都是
+既有的 Windows 测试可移植性问题（TOML 路径反斜杠 67、`/proc` 路径 1、Raft WAL 截断 1），与本次修改无关。
+本次顺手把改动涉及的测试助手（dataplane `state()`、`control_client::agent()`、`peers` 和 `link_state` 的用例）
+改成用正斜杠写 `state_dir`，所以这些模块的测试现在在 Windows 上也能跑。netns 与真实多主机脚本未在本次修复后
+重跑，需要 Linux 环境确认。
