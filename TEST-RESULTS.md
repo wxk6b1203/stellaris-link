@@ -829,3 +829,169 @@ peer path MTU: 1414
 - 大规模/长时间 soak、磁盘慢 IO 注入
 - 多 controller 用各自 key 签发凭据的跨地域实测（本地只验证单 controller）
 - static 模式的大规模（>10 节点）与动态增删（当前每个变更都要改配置）
+
+---
+
+## 11. 2026-12-01 L3 广播/组播复制（10.0.10.42）
+
+环境：Ubuntu 5.15 x86_64，3 个 network namespace + Linux bridge（每对节点直连），
+static 模式 + `routing.link_state = true`，TUN L3 overlay `10.111.0.0/16`。
+命令：`sudo BIN=... ./scripts/test-netns-multicast.sh`（连续运行两次均通过）。
+
+| 用例 | 结果 |
+|---|---|
+| a 发 `255.255.255.255:9001` | b、c 各收到 1 份 |
+| a 发 `10.111.255.255:9002`（overlay 定向广播） | b、c 各收到 1 份 |
+| b join `239.130.0.5`，等 3s 后 a 发 5 个 | b 收到 5；c 的 `mcast_delivered` 不增长；a 的 LSA 已学到 b 的订阅 |
+| a 发未知组 `239.200.0.1` | c 的 `mcast_delivered` 增长（回退泛洪） |
+| b join `ff02::fb`，a 用稳定 link-local 发 3 个 | b 收到 3；c 不增长 |
+| a `local_rate_pps=50`，发 200 个广播 | b 收到约 50 份 |
+| b 发 200 个广播 | a 的 `mcast_peer_limited` 增长 |
+| a 的 ACL 拒绝 `224.0.0.0/4` 后发组播 | b 不增长；a 的 `acl_denied` 增长 |
+| 单播 ping a→b、a→c | 通过（回归） |
+
+回归脚本（同一二进制）：`test-linux-netns-tun.sh`、`test-netns-acl-reject.sh`、
+`test-netns-qos-runtime.sh`、`test-netns-reassembly.sh`、`test-netns-ipv6-mtu1280.sh`、
+`test-linux-netns-ipv6.sh`、`test-linux-netns-3node.sh` 全部通过。
+
+本机：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace` 284 macOS / 285 Linux passed / 0 failed / 2 ignored。
+
+实施评审、与设计的偏差、IPv6 MTU/link-local 限制见 [MULTICAST.md](MULTICAST.md) §19。
+
+---
+
+## 12. 2026-12-02 真实多地域云主机（广播/组播 + 异构网络）
+
+临时测试机（当日 03:00 到期）：
+
+- 深圳 VPC `10.0.0.0/24`：公网入口 `120.77.233.189`（内网 .88/.89，双网卡），
+  `10.0.0.90`、`.91`、`.92`、`.93`（2 vCPU，Ubuntu 6.8，内核自带 TUN）。
+- 乌兰察布 VPC `172.16.128.0/24`：公网入口 `8.130.12.189`（内网 .171/.172，双网卡），
+  `172.16.128.173`、`.174`（2 vCPU，Ubuntu 6.8）。
+- 安全组开放 TCP/UDP `5669-6000`；所有节点 root SSH。
+- 二进制：`stellaris-agent`/`stellaris-controller` Linux x86_64，sha256
+  `d8586369cd748d22788d07575692544d8fa82e7f9315cbd0c1818f81abf35637`（agent）。
+
+| 用例 | 结果 |
+|---|---|
+| 深圳 4 节点 VPC（.90/.91/.92/.93）广播/组播，`scripts/test-real-multicast.sh` | ✅ 全绿（15 个断言） |
+| 4 节点：2000B 广播经 TUN 分片、agent 重组、接收端 UDP 收到完整 2000B | ✅ |
+| 4 节点：H4 TUN MTU=1200（IPv6 不可用），其余 1280；IPv4 广播/组播/限速/max_fanout | ✅ |
+| 深圳 .90 ↔ 乌兰察布 .173 公网直连 overlay | 54 ms RTT，MTU 1414，2000B 分片 ping 0% loss |
+| 跨地域直连广播/组播/IPv6 `ff02::fb`（2 节点） | ✅ |
+| 强制 iroh relay（Sh 阻断 5906/5907 直连），`relay_recipients=false` | 广播 0 份，`mcast_no_recipients` +1 |
+| 同上，`relay_recipients=true` | 广播 1 份；`/v1/peers` path=relay，RTT 478ms，MTU 1162 |
+| 深圳 3 节点 IPv6 overlay（`fd00:251::/64`，TUN MTU 1398） | ✅ 双向 ping6 |
+| 单 controller（.90）+ 两个 member（.91/.92）controller 模式 | ✅ 广播、组播、`/v1/snapshot` MemberView `mcast` 同步 |
+| 单播 TCP/ping、direct 路径回归 | ✅ |
+| IGMP querier 刷新：join 后 5s/38s 组仍在（>30s 老化期），socket close 后 leave 立即消失 | ✅ |
+
+**发现**：控制器模式测试最初在组播接收 socket 退出后立即查 snapshot，看到空 `mcast`；
+这是接收进程发送 IGMP leave 后的正确结果，不是同步 bug。把 snapshot 断言移到接收
+socket 仍 join 时后稳定通过；同时用 `/v1/model`、`/v1/snapshot`、`/v1/manifest` 连续
+8 次采样确认三者一致。
+
+**结论**：真实 VPC、跨地域公网、N0 relay、IPv6、controller 模式和 MTU 异构路径下，
+广播/组播复制、IGMP/MLD 侦听与 LSA 同步均工作。
+
+**附带修复（测试基础设施/读语义）**：3 controller Raft HA 在临时机上的原始失败是
+`test-real-3host-ha.sh` 从 follower 的 `/v1/snapshot` 读数据，而 follower 默认必须
+返回 `503 ... forward request to Some(leader)`（设计中的 follower read 是 opt-in）。
+已实现 `/v1/snapshot?allow_stale=true` 和 `/v1/model?allow_stale=true`（默认行为不变，
+仍然 leader 线性化读），并把两个 HA/bootstrap 测试改为显式 opt-in；随后 3 controller
+HA、leader kill、新 leader 选举和 surviving replica snapshot 全部通过。
+另修正了 9 个仓库内测试脚本缺失的可执行位（CI 以 `./scripts/...` 直接执行）。
+
+---
+
+## 13. 2026-12-02 缺陷修复批次
+
+在临时云主机和完整 CI 脚本复跑过程中定位并修复了以下问题；每项都在修复后重新执行了对应脚本：
+
+| 问题 | 影响 | 修复 / 验证 |
+|---|---|---|
+| 9 个测试脚本提交时缺少可执行位 | CI 直接 `./scripts/...` 报 `Permission denied` | `chmod +x` 全部 `scripts/*.sh`；完整 CI Linux 套件通过 |
+| follower 的 `/v1/snapshot`、`/v1/model` 返回 503 “forward to leader” | HA/bootstrap/state 测试把 follower 当 leader 读，误报失败；设计中的 follower read 是 opt-in 但未实现 | 新增 `allow_stale=true` 查询参数（默认仍是 leader ReadIndex）；HA、bootstrap、state-ha、raft-3node 测试改为显式 opt-in；3 controller HA + leader kill + 新 leader 验证通过 |
+| `clamp_tcp_mss` 只认裸 IPv6 头 | 带 Hop-by-Hop/Destination Options 的 IPv6 TCP 不做 MSS clamp，可能超过 path MTU | 用 `transport_offset` 定位 TCP 头并新增单测；workspace 测试 284 macOS / 285 Linux passed |
+| `test-linux-netns-3node-controller.sh` 的 `echo ===$f` | shellcheck `-S error` 报 SC2284 | 加引号，`shellcheck -S error scripts/*.sh` 全部通过 |
+| Raft TLS 3 节点测试在 seed 复制前就发 LSA | 偶发 403，误报 | leader 后等待 member 出现在 model 中再发 LSA；`test-controller-raft-tls-3node.sh` 通过 |
+| Raft 重启测试用默认线性化读查 follower | 重启后的旧 leader 跟随者读 503，误报 seq=0 | 使用 `allow_stale=true`；`test-controller-raft-3node.sh` 的 crash recovery 通过 |
+| `test-raft-persistence.sh` 使用 `raft_bind = 127.0.0.1:0` | 当前校验要求 Raft peer 固定端口，测试无法启动 | 改为固定端口；5100 LSA 导入 31.7s、重启 0.17s、5100 条恢复通过 |
+| `dataplane::tests::route_ownership_is_parsed_from_ip_output` 在 Linux 上失败 | macOS 跳过 Linux-only 测试；CI Linux 会红。断言误把 `proto 240` 当成 `dev` 不匹配 | 改为断言 `dev stellaris0x` 不匹配 `stellaris0`；Linux `cargo test` 215 passed |
+
+完整 Linux CI 套件（TLS、ACK、审批、failover、bootstrap、quorum、membership、netns TUN/ACL/重组/3 节点 controller/IPv6 MTU/QoS/route takeover/drain/multicast）在本轮修复后全部通过。另有
+`test-controller-state-ha.sh`、`test-controller-raft-3node.sh`、
+`test-controller-raft-tls-3node.sh`、`test-netns-route-safety.sh`、
+`test-raft-persistence.sh`、NAT44/NAT66、mDNS/UDP discovery 通过。
+`test-real-3host-ha.sh` 增加了 `CPORT/RPORT` 参数，已用 `CPORT=5761 RPORT=5762`
+在深圳 3 台主机上实际跑通（leader kill → 新 leader → surviving replica snapshot）。
+
+---
+
+## 14. 2026-12-02 P1/P2 修复回归与压测方案评估
+
+### 14.1 本轮修复
+
+| 问题 | 修复 |
+|---|---|
+| 逐接收方 ACL 的分片缓存只按 `src/dst/proto/id/direction` 建 key，多个 recipient 的 verdict 互相覆盖 | `FragmentKey` 加入 `peer`/`zone`；增加“两个 peer + 分片广播 + peer allowlist”单测 |
+| `is_membership_control` / `is_icmp_error` 仍把 IPv6 非首片载荷当 ICMP 头 | 非首片直接不解析：membership control 返回 false（作为数据处理），`is_icmp_error` 返回 true（不生成错误）；增加断言 |
+| `fragment_offset` 注释与实现不一致 | IPv6 分片偏移统一归一化为 octet（`field & 0xfff8`），注释同步 |
+| `multicast.snooping` 默认值变更没有用户可见说明 | 新增 [RELEASE-NOTES.md](RELEASE-NOTES.md)，说明默认从 true 改为 false 的兼容性原因和迁移方法 |
+
+验证：
+
+- macOS `cargo test --workspace`：**299 passed, 0 failed, 2 ignored**；
+- Linux `cargo test --workspace`：**300 passed, 0 failed, 2 ignored**；
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过；
+- 临时 harness 复现修复前后：ACL 分片 `later A` 从 `Deny` 变为 `Allow`；非首片 `is_membership_control` 从 true 变为 false。
+
+### 14.2 Linux 功能回归
+
+在深圳新临时机（4 核 8 GB，x86_64）上用当前二进制（sha256
+`5f8af83e2395f1fd38ec83010cf30154f46b11f3e1f2365d26dac5a36a5c1743`）：
+
+| 测试 | 结果 |
+|---|---|
+| `scripts/test-netns-multicast.sh` | ✅ 广播/组播、snooping、未知组、IPv6、local/peer 限速、ACL、计数器 |
+| `scripts/test-netns-acl-reject.sh` | ✅ |
+| `scripts/test-netns-qos-runtime.sh` | ✅ |
+| `scripts/test-netns-reassembly.sh` | ✅ |
+| `scripts/test-netns-ipv6-mtu1280.sh` | ✅ 1 MiB IPv6 TCP |
+| `scripts/test-real-multicast.sh`（4 台深圳 VPC 主机） | ✅ 全部 15 项，含 2000B 分片广播、ACL、max_fanout、1200 MTU 节点 |
+
+### 14.3 压测方案评估与缩小版实测
+
+[STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 的方法论基本成立，但**按当前文档不能直接执行**：
+
+- §11 的脚本全部是“待实现”，没有 `scripts/stress/`；
+- 默认端口 `20001+`、controller `46000/46002` 不在本次安全组开放范围 `5689–6000`；
+- 方案要求 N=50 用 8 核/16 GB、N=100 用 16 核/16 GB、N=200 用 64 核/32 GB；
+  本次只有 4 核/8 GB，无法达到判定拐点；
+- controller 模式没有说明跨主机/跨地域的 NAT、安全组和 controller 端口；
+- 单节点加入用例需要先改所有 peer 并重启全网，测到的是“带 N+1 配置的冷启动 + 单节点启动”，不是动态加入；
+- `iptables -t nat -F` 会清掉主机上所有 NAT 规则，应使用独立链；
+- 采样会把控制机到 netns 的 API 流量计入 `p<i>` 的 tx，且只统计 agent 进程 CPU，不含内核 softirq；
+- 稳态前没有“所有 peer connected / FIB 稳定”判定，N=200 时 3 分钟可能不够。
+
+用临时 harness 在同机 netns 做了缩小版 P2P 稳态（ports 5701+，60s 采样）：
+
+| N | 每节点 CPU（核） | 每节点接收带宽 | 每节点接收 pps | 启动到全网 connected |
+|---|---|---|---|---|
+| 10 | 0.010–0.011 | 0.232–0.238 Mbps | 68–72 | 2s |
+| 20 | 0.028–0.031 | 1.532–1.552 Mbps | 225–231 | 5s |
+
+两个点拟合：带宽指数约 **2.7**（接近方案假设的 3），pps 指数约 **1.7**。
+N=30 在 4 核/8 GB 主机上 180s 内没有达到全网 connected，随后被清理；这说明
+4 核主机不适合方案的 N=25 单机阶段，与方案要求的 N=50 需要 8 核一致。
+
+实测还发现方案 §1 的 pps 预算偏低：方案给 N=10 的预期是 18 pps，实测约 70 pps；
+带宽 0.23 Mbps 与预期 0.2 Mbps 接近。N=20 实测 228 pps、1.54 Mbps，方案 N=25
+预期为 120 pps、2.6 Mbps，pps 偏差约 2 倍。需要把 QUIC/iroh 控制帧、LSA 逐邻居
+发送和 API 采样分开计数后再校准。
+
+**结论**：方案适合作为后续实施前的控制面基线设计，但目前不能直接产出 N=50/100
+的判定数据；应先实现 `scripts/stress/`、参数化端口/主机数、加 readiness gate 和
+API/内核 CPU 计量，再在 8 核以上主机上跑 N=50。此次只完成了 N=10/20 的 smoke
+baseline。

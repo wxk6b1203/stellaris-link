@@ -24,6 +24,8 @@ pub struct Config {
     #[serde(default)]
     pub dataplane: DataplaneConfig,
     #[serde(default)]
+    pub multicast: MulticastConfig,
+    #[serde(default)]
     pub api: ApiConfig,
     #[serde(default)]
     pub acl: AclConfig,
@@ -627,6 +629,92 @@ fn default_mtu() -> u16 {
     1280
 }
 
+/// L3 broadcast/multicast replication.
+///
+/// Replication is entirely local to the agent: packets read from the TUN are
+/// copied to a set of connected peers, and packets received from the mesh are
+/// delivered to the local TUN exactly once. There is no spanning tree because
+/// received copies are never re-replicated.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MulticastConfig {
+    /// Master switch. `false` restores the old behaviour (broadcast and
+    /// multicast are dropped because they have no usable FIB next hop).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Parse IGMP/MLD reports and advertise groups in the LSA. `false` is the
+    /// MVP behaviour: every broadcast/multicast packet is sent to all peers.
+    ///
+    /// Off by default because it is a wire-format change: an LSA or controller
+    /// snapshot carrying subscriptions no longer verifies on agents older than
+    /// this field. Enable it only once every node in the network runs a
+    /// version that understands `mcast`.
+    #[serde(default)]
+    pub snooping: bool,
+    /// Maximum copies per replicated frame; `0` means unlimited. When more
+    /// peers are connected than this, the copies go to direct peers first and
+    /// then in NodeId order, so the same peers are left out every time.
+    #[serde(default)]
+    pub max_fanout: usize,
+    /// Also copy to peers whose best path is a relay. Copying over a relay
+    /// consumes relay bandwidth, so some deployments disable it.
+    #[serde(default = "default_true")]
+    pub relay_recipients: bool,
+    /// Local (TUN-to-mesh) replication rate limit; `0` means unlimited.
+    #[serde(default = "default_mcast_rate_pps")]
+    pub local_rate_pps: u32,
+    #[serde(default = "default_mcast_rate_bps")]
+    pub local_rate_bps: u64,
+    /// Per-peer (mesh-to-TUN) replication rate limit; `0` means unlimited.
+    #[serde(default = "default_mcast_rate_pps")]
+    pub peer_rate_pps: u32,
+    #[serde(default = "default_mcast_rate_bps")]
+    pub peer_rate_bps: u64,
+    /// Inject a periodic IGMPv2 General Query into the TUN (IPv4 only) so the
+    /// kernel re-reports existing memberships after an agent restart.
+    #[serde(default = "default_true")]
+    pub querier: bool,
+    #[serde(default = "default_mcast_query_interval")]
+    pub query_interval_secs: u64,
+    /// Maximum number of groups advertised in one LSA / accepted from one
+    /// remote node.
+    #[serde(default = "default_mcast_max_groups")]
+    pub max_groups: usize,
+}
+
+impl Default for MulticastConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            snooping: false,
+            max_fanout: 0,
+            relay_recipients: true,
+            local_rate_pps: default_mcast_rate_pps(),
+            local_rate_bps: default_mcast_rate_bps(),
+            peer_rate_pps: default_mcast_rate_pps(),
+            peer_rate_bps: default_mcast_rate_bps(),
+            querier: true,
+            query_interval_secs: default_mcast_query_interval(),
+            max_groups: default_mcast_max_groups(),
+        }
+    }
+}
+
+fn default_mcast_rate_pps() -> u32 {
+    500
+}
+
+fn default_mcast_rate_bps() -> u64 {
+    4_000_000
+}
+
+fn default_mcast_query_interval() -> u64 {
+    125
+}
+
+fn default_mcast_max_groups() -> usize {
+    64
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApiConfig {
     #[serde(default = "default_api_bind")]
@@ -863,6 +951,16 @@ impl Config {
         if self.control.manifest_ttl_secs == 0 {
             return Err(ConfigError::Invalid(
                 "control.manifest_ttl_secs must be > 0".into(),
+            ));
+        }
+        if self.multicast.query_interval_secs < 10 {
+            return Err(ConfigError::Invalid(
+                "multicast.query_interval_secs must be >= 10".into(),
+            ));
+        }
+        if self.multicast.max_groups == 0 {
+            return Err(ConfigError::Invalid(
+                "multicast.max_groups must be > 0".into(),
             ));
         }
         for (name, value) in [
@@ -1815,6 +1913,51 @@ cidr = \"10.30.0.0/25\"
 "
         );
         assert!(Config::from_toml(&overlap).is_err());
+    }
+
+    #[test]
+    fn multicast_defaults_and_validation() {
+        let base = r#"
+[node]
+name = "a"
+
+[network]
+name = "demo"
+cidr = "10.7.0.0/16"
+"#;
+        let config = Config::from_toml(base).unwrap();
+        assert!(config.multicast.enabled);
+        // Snooping changes the signed LSA/snapshot format, so it is opt-in.
+        assert!(!config.multicast.snooping);
+        assert_eq!(config.multicast.local_rate_pps, 500);
+        assert_eq!(config.multicast.local_rate_bps, 4_000_000);
+        assert_eq!(config.multicast.query_interval_secs, 125);
+        assert_eq!(config.multicast.max_groups, 64);
+
+        let tuned = format!(
+            "{base}
+[multicast]
+enabled = false
+snooping = true
+max_fanout = 8
+relay_recipients = false
+local_rate_pps = 0
+peer_rate_bps = 0
+querier = false
+"
+        );
+        let config = Config::from_toml(&tuned).unwrap();
+        assert!(!config.multicast.enabled);
+        assert!(config.multicast.snooping);
+        assert_eq!(config.multicast.max_fanout, 8);
+        assert!(!config.multicast.relay_recipients);
+        assert_eq!(config.multicast.local_rate_pps, 0);
+        assert_eq!(config.multicast.peer_rate_bps, 0);
+
+        let short_interval = format!("{base}\n[multicast]\nquery_interval_secs = 5\n");
+        assert!(Config::from_toml(&short_interval).is_err());
+        let zero_groups = format!("{base}\n[multicast]\nmax_groups = 0\n");
+        assert!(Config::from_toml(&zero_groups).is_err());
     }
 
     #[test]

@@ -297,6 +297,7 @@ overlay_ip = "10.7.0.2"
             ],
             overlay_ip: Some("10.7.0.2".parse().unwrap()),
             addrs: vec![],
+            mcast: Vec::new(),
         };
         assert!(lsa_authorized(&state, &own));
         let bad = Lsa {
@@ -442,6 +443,7 @@ overlay_ip = "10.7.0.2"
             }],
             overlay_ip: Some("10.7.0.2".parse().unwrap()),
             addrs: Vec::new(),
+            mcast: Vec::new(),
         };
         assert!(!lsa_authorized(&state, &lsa));
         assert!(!inbound_source_allowed(

@@ -2,7 +2,7 @@
 
 **A fully controllable, Rust-native L3 overlay network with optional control plane, per-node route query, and route adjustment.**
 
-> 状态：**controller HA + P1 数据面生产化基线已完成**（2026-11-23）。3 节点 openraft/mTLS/快照/故障恢复、真实物理三主机 HA、IPv4/IPv6 overlay、NAT44/66、public exit、MSS/MTU/PTB、fragment ACL、direct→relay 切换、per-class queue 已验证。
+> 状态：**controller HA + P1 数据面生产化基线已完成**（2026-11-23）；**2026-12-01 新增 L3 广播/组播复制**（IGMP/MLD 侦听、LSA 订阅同步、每 peer 限速、Linux 三节点 netns 验证，见 [MULTICAST.md](MULTICAST.md)）。3 节点 openraft/mTLS/快照/故障恢复、真实物理三主机 HA、IPv4/IPv6 overlay、NAT44/66、public exit、MSS/MTU/PTB、fragment ACL、direct→relay 切换、per-class queue 已验证。
 > **2026-11-24 已按 [AUDIT.md](AUDIT.md) 修复 P0/P1 并继续完成 P2**：LSA Ed25519 签名、transit capability、OS 路由防护、iroh 走 Raft、Raft 鉴权/超时、routes/LSA TTL/epoch 入 Raft、签名 join、admin secret、动态 membership、签名审批入网、ACL ICMP reject、应用层分片重组、IPv6 最小 MTU、discovery/relay 配置校验、metrics/audit、systemd/CI。剩余边界（真 multipath、真实互联网 PTB 未观测、macOS NAT、Windows）仍以 AUDIT.md 为准。设计记录见 [OPENRAFT-HA.md](OPENRAFT-HA.md)。
 > **2026-11-27 安全复核修复**：HTTP `POST /v1/lsa` 现在默认要求
 > `{ "lsa": ..., "signature": ... }` 的 Ed25519 签名（`control.allow_unsigned_lsa = true`
@@ -77,11 +77,12 @@
 - **CLI**：`stellaris status`、`peer list`、`route list/lookup/explain/add/delete/pin/unpin/drain/reset`。
 - **传输**：iroh 1.5（QUIC）静态 peer；direct/relay 路径与 RTT 可见；固定 UDP 端口，便于 LAN/实验环境直连。
 - **数据面**：TUN（Linux/macOS）+ 16 字节 MeshHeader；IPv4 + IPv6 overlay；TTL/转发/anti-spoof；subnet gateway；NAT44/NAT66 public exit；fragment 解析/ACL；TCP MSS clamp、peer path MTU、ICMPv4/v6 PTB；初始 MTU 1100 + 自适应；需要 root/CAP_NET_ADMIN。
+- **广播/组播**：本地 TUN 发出的 IPv4 有限/定向广播、IPv4/IPv6 组播复制给已连接 peer；入站只投递、不转发、不发 ICMP；ACL 对每个接收方逐个生效；隐式组泛洪、未知组泛洪、`max_fanout`、relay 过滤、本机/每 peer 令牌桶；`/v1/status.multicast`、`/metrics`、`stellaris mcast list`。可选的 IGMPv2/v3、MLDv1/v2 侦听 + LSA 立即同步（`multicast.snooping`，**默认关闭**，因为会改变 LSA/快照的签名内容，旧版本节点无法验签，需整网升级后再开）。Linux 下为 IPv6 组播安装由 NodeId 派生的稳定 link-local；IPv6 组播要求 TUN MTU ≥ 1280。
 - **API/控制面**：非 loopback `api.bind` 必须配置 `api.token`；`api.read_token` 只允许读操作，写操作仍需要 admin token；`api.previous_tokens` / `control.previous_secrets` 支持轮换窗口；controller 可配置 `control.leader_id`，legacy 路径非 leader 拒绝写入（Raft 路径由 quorum/leader hint 处理）；非 loopback `control.bind`/controller iroh 必须配置 `control.secret`。
 - **入网安全**：无控制面的小规模部署可用 `network.auth.mode = "static"`（WireGuard 式：只接受 `[[peers]]` 里的 node key，iroh 握手本身已完成 key 认证）；生产多节点用 controller 签发的 `MembershipCredential`（network/node/overlay/prefixes/capabilities/revision/not_after），peer 在 iroh 握手时用 `control.controller_keys` 验签；没有共享秘密、没有 join token。`POST /v1/enroll` 是唯一签发入口（预注册即签发，否则进 Raft 待审队列由管理员 `approve/deny`）；`POST /v1/members/{node}/grants` 独立更新授权；`POST /v1/revoke` 撤销后 member ≤10s 断连并丢弃 grant；数据面 source grant（转发他人源地址需要 `transit` capability）、LSA 前缀 grant 与凭据同源；`control.admin_secret` 与 member secret 分权。
 - **IPAM**：controller 侧地址池/CIDR/范围/排除项、租约与隔离期、`/v1/ipam/*` CRUD、enroll/approve 自动分配；member 用 `node.ipam = "auto"` 从凭据取地址并配置 TUN，重启复用缓存地址。DHCP 明确不做。
 - **RoutePolicy**：配置化 policy engine（Accept/Deny/SetLocalPref/SetMetric/SetAdminDistance/SetWeight），在 RIB→FIB 前执行；`Match.zone` 已实现 AZ 匹配。
-- **测试**：FIB/路由/持久化/报文解析/数据面决策/ACL/QoS/API 鉴权/controller 签名/SPF 单元测试；`demo-two-node.sh` 双节点 iroh（static 模式）；`test-real-static-mesh.sh` 4 主机 static 全互联；`test-real-ipam.sh` 4 主机自动地址分配、mesh ping、重启复用、撤销隔离；`docker-two-node-tun.sh` 双容器 TUN；`docker-subnet-gateway.sh` a→b→c 1000B ping；`demo-linkstate.sh`/`demo-distributed-linkstate.sh` 自动路由与 `TEST_FAILOVER=1` 撤路；`demo-iroh-controller.sh` iroh control；`demo-controller-discovery.sh` controller 自动发现成员；`test-real-3host-ha.sh` / `test-real-3host-overlay.sh` / `test-real-3host-ipv6.sh` / `test-real-3host-roaming.sh` 真实物理三主机 HA、IPv4/IPv6、roaming。
+- **测试**：FIB/路由/持久化/报文解析/数据面决策/ACL/QoS/API 鉴权/controller 签名/SPF 单元测试；`demo-two-node.sh` 双节点 iroh（static 模式）；`test-real-static-mesh.sh` 4 主机 static 全互联；`test-real-ipam.sh` 4 主机自动地址分配、mesh ping、重启复用、撤销隔离；`docker-two-node-tun.sh` 双容器 TUN；`docker-subnet-gateway.sh` a→b→c 1000B ping；`demo-linkstate.sh`/`demo-distributed-linkstate.sh` 自动路由与 `TEST_FAILOVER=1` 撤路；`demo-iroh-controller.sh` iroh control；`demo-controller-discovery.sh` controller 自动发现成员；`test-real-3host-ha.sh` / `test-real-3host-overlay.sh` / `test-real-3host-ipv6.sh` / `test-real-3host-roaming.sh` 真实物理三主机 HA、IPv4/IPv6、roaming；`test-netns-multicast.sh` 三节点广播/组播、IGMP/MLD 订阅同步、IPv6 链路本地组播、限速与 ACL。
 
 ## 尚未实现（剩余硬化）
 
@@ -664,11 +665,15 @@ examples/               # 示例 TOML
 | [IPAM-RECONFIG.md](IPAM-RECONFIG.md) | IPAM 地址热重配的设计与限制 |
 | [RELAY-FAILOVER.md](RELAY-FAILOVER.md) | relay 故障切换/多 relay 的规划与 TODO（未实施） |
 | [MULTI-NETWORK.md](MULTI-NETWORK.md) | 多网络隔离与单进程多网络设计 |
-| [MULTICAST.md](MULTICAST.md) | L3 广播/组播复制的设计（MVP、IGMP/MLD 侦听、订阅同步；未实施） |
+| [MULTICAST.md](MULTICAST.md) | L3 广播/组播复制：设计、实施评审、IGMP/MLD 侦听、订阅同步、测试结果 |
+| [CONTROL-PLANE-SCALING.md](CONTROL-PLANE-SCALING.md) | 控制面扩展性设计：LSA 按内容洪泛与水平分离、快照瘦身、按 generation 条件拉取（未实施） |
+| [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) | 控制面压测方案（ip netns，不用 Docker）：环境、拓扑、用例、判定标准 |
 | [REAL-LAN-MDNS.md](REAL-LAN-MDNS.md) | 真实局域网 mDNS 验证记录 |
 | [OPENRAFT-HA.md](OPENRAFT-HA.md) | openraft controller HA 设计与实现记录 |
 | [examples/policy.toml](examples/policy.toml) | ACL/QoS 配置示例 |
 | [examples/offline-node.toml](examples/offline-node.toml) | 离线凭据成员配置示例 |
+| [scripts/test-real-multicast.sh](scripts/test-real-multicast.sh) | 真实多主机广播/组播、IGMP/MLD 同步、IPv6、限速/ACL 测试（需 4 台互通的 Linux 主机） |
+| [scripts/mcast_client.py](scripts/mcast_client.py) | 上述测试的收发/状态/ACL 辅助脚本 |
 | [scripts/demo-linkstate.sh](scripts/demo-linkstate.sh) | controller-mediated link-state 演示 |
 | [scripts/demo-distributed-linkstate.sh](scripts/demo-distributed-linkstate.sh) | 分布式 LSA/SPF 演示 |
 | [stellaris-linking-routing-design.md](stellaris-linking-routing-design.md) | 路由/低功耗设计背景 |

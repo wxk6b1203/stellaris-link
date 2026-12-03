@@ -81,7 +81,7 @@ secret = sys.argv[1]
 sets = []
 for i in (1, 2, 3):
     req = urllib.request.Request(
-        f"http://127.0.0.1:{49400 + i}/v1/model",
+        f"http://127.0.0.1:{49400 + i}/v1/model?allow_stale=true",
         headers={"x-stellaris-secret": secret},
     )
     model = json.load(urllib.request.urlopen(req, timeout=3))

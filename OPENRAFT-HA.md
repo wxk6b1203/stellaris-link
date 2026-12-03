@@ -235,7 +235,8 @@ append_entries / vote / full_snapshot
 
 - 写：只允许 leader；follower 返回 leader hint（HTTP 307/409 + `leader` 字段）。
 - member snapshot 读：默认 **leader 线性化读**；
-- 可选 follower read：显式 opt-in，接受 stale；
+- 可选 follower read：显式 `?allow_stale=true`（snapshot/model），接受 stale；
+  默认仍要求 leader ReadIndex，follower 直接读返回 503 + leader hint；
 - `ensure_linearizable()` 后再构建 snapshot；
 - snapshot 带 epoch/generation + controller 签名；member 校验。
 

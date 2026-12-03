@@ -86,6 +86,14 @@ for _ in $(seq 1 100); do
 done
 [[ -n "${L:-}" ]] || { echo "FAIL: no leader" >&2; for i in 1 2 3; do echo "--- n$i"; tail -30 "$TMP/n$i.log"; done; exit 1; }
 echo "tls leader=$L"
+# The first election can complete before the leader's bootstrap seed is
+# applied everywhere; wait for the member before authorizing its LSA.
+for _ in $(seq 1 100); do
+  if curl -fsS -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:4810$L/v1/model?allow_stale=true" 2>/dev/null | grep -q "0101010101010101010101010101010101010101010101010101010101010101"; then
+    break
+  fi
+  sleep 0.1
+done
 LSA=$(python3 - <<'PY'
 import json
 print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101010101010101","seq":1,"zone":None,"links":[],"prefixes":[{"prefix":"192.168.202.0/24","metric":0}],"overlay_ip":"10.7.0.20","addrs":[]}))

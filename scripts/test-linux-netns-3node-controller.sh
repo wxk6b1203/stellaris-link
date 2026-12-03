@@ -141,6 +141,6 @@ sleep 1
 kill $TCP_PID 2>/dev/null || true
 cat "$DIR/b.tcp"
 echo '--- logs ---'
-for f in "$DIR"/{a,b,c}.log; do echo ===$f; grep -E 'inbound mesh|dropped|spoofed|no transit|deliver|forward' "$f" | tail -20; done
+for f in "$DIR"/{a,b,c}.log; do echo "===$f"; grep -E 'inbound mesh|dropped|spoofed|no transit|deliver|forward' "$f" | tail -20; done
 ip netns exec sb curl -fsS -H 'x-stellaris-secret: ctrl-secret' http://127.0.0.1:46200/v1/status >/dev/null
 echo "OK: 3-node controller TUN/LSA/transit test passed (ping + status asserted)."

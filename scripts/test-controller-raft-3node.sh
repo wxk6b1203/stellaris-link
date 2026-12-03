@@ -170,7 +170,7 @@ for _ in $(seq 1 100); do
 done
 [[ "${OLD_LEADER:-}" == "$NL" ]] || { echo "FAIL: restarted leader did not rejoin" >&2; tail -30 "$TMP/n$L.log"; exit 1; }
 for _ in $(seq 1 100); do
-  SEQ=$(curl -fsS -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:4790$L/v1/model" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("lsas",{}).get("0101010101010101010101010101010101010101010101010101010101010101",{}).get("seq",0))' 2>/dev/null || echo 0)
+  SEQ=$(curl -fsS -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:4790$L/v1/model?allow_stale=true" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("lsas",{}).get("0101010101010101010101010101010101010101010101010101010101010101",{}).get("seq",0))' 2>/dev/null || echo 0)
   [[ "$SEQ" == "2" ]] && break
   sleep 0.1
 done

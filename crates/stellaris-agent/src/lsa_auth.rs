@@ -77,6 +77,7 @@ mod tests {
             }],
             overlay_ip: Some("10.7.0.1".parse().unwrap()),
             addrs: vec!["192.0.2.1:5611".parse().unwrap()],
+            mcast: Vec::new(),
         }
     }
 
@@ -102,6 +103,24 @@ mod tests {
         assert!(!verify(&network, &lsa, &signature));
         let other = NetworkId::new();
         assert!(!verify(&other, &lsa, &signature));
+    }
+
+    #[test]
+    fn empty_mcast_is_omitted_and_mcast_is_signed() {
+        let (secret, origin) = node(3);
+        let mut lsa = lsa(origin, 42);
+        let network = NetworkId::new();
+        let encoded = serde_json::to_vec(&lsa).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&encoded).contains("mcast"),
+            "empty subscriptions must not change the signed bytes"
+        );
+        let signature = sign(&secret, &network, &lsa);
+        lsa.mcast.push("239.1.1.1".parse().unwrap());
+        assert!(String::from_utf8_lossy(&serde_json::to_vec(&lsa).unwrap()).contains("mcast"));
+        assert!(!verify(&network, &lsa, &signature));
+        let signature = sign(&secret, &network, &lsa);
+        assert!(verify(&network, &lsa, &signature));
     }
 
     #[test]

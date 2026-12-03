@@ -318,7 +318,7 @@ ALPN: stellaris/data/1
 ```
 
 - 网络字节序；`ver=1`。
-- `flags`：bit0=control，bit1=ECN；其余 0。
+- `flags`：bit0=control，bit1=ECN，bit2=`FLAG_REPLICATED`（源自信道本地广播/组播复制；收到后只允许投递到 TUN，目的地址为单播时丢弃）；其余 0。
 - `ttl`：默认 64；转发减一；0 丢弃。
 - `network_hash`：`SHA-256(network_id)` 前 32 位（不再使用 xxhash64）；manifest 启动时检测碰撞。
 - `flow_hash`：5 元组哈希；0 表示未计算。
@@ -327,7 +327,8 @@ ALPN: stellaris/data/1
 ### 2.3 认证与 anti-spoof
 
 - 连接身份 = iroh endpoint key；`Hello` 绑定 network/epoch/nonce。
-- 入站源 IP 必须在 peer 的 `allowed_src`：
+- 入站源 IP 必须在 peer 的 `allowed_src`（IPv6 链路本地组播的源地址例外：必须等于
+  由该 peer 的 `NodeId` 派生的稳定 `fe80::` 地址，见 [MULTICAST.md](MULTICAST.md)）：
   - 自己的 mesh IP/32；
   - 它通告的 subnet 前缀（`can_route`）；
   - 显式允许的 NAT 源（v2）。
@@ -550,7 +551,8 @@ data: {"connected":true,"epoch":7,"generation":43}
 GET  /v1/status          # 网络/generation/route/ack 数
 GET  /v1/policy          # {acl, qos}
 PUT  /v1/policy          # replace ACL/QoS policy, persisted
-GET  /v1/snapshot?node=<id>  # {network_id, epoch, generation, members[{node_id,zone,overlay_ip,addrs,prefixes,links,last_seq}], routes[], signature}
+GET  /v1/snapshot?node=<id>[&allow_stale=true]  # {network_id, epoch, generation, members[{node_id,zone,overlay_ip,addrs,prefixes,links,last_seq,mcast[]}], routes[], signature}
+GET  /v1/model[?allow_stale=true]         # Raft state-machine model (admin or member view)
 POST /v1/routes          # {prefix, via, metric}
 POST /v1/lsa             # LSA {origin,seq,zone,links[],prefixes[]}
 POST /v1/ack             # {node, generation, epoch}
@@ -598,6 +600,7 @@ Member 每 2 秒拉 snapshot；generation 变化时把 `source=controller` 的�
 - `seq` 由 LSA origin 单调递增，重复/旧 LSA 丢弃；
 - 每 2s Ping/Pong；7s 无 Pong 认为 peer down，撤回本节点 LSA 中到该 peer 的 link 并重算路由。LSA 30s 未刷新即过期，controller/agent 都会清理；SPF 等代价下一跳会生成多条 RouteEntry，由 FIB 做 ECMP。
 - LSA link metric 由当前 RTT（`rtt_ms/10`，最小 1）加跨 zone penalty 得到，并每 5s 重新发布；LSA 可携带 `overlay_ip` 与 underlay `addrs`；收到未知 origin 的 LSA 后，节点自动加入 PeerRegistry 并建立 iroh 连接（seed 仍来自静态 `[[peers]]`）。
+- LSA 可携带 `mcast: [IpAddr]`（本机 IGMP/MLD 侦听到的组，排序去重，`max_groups` 截断；空数组不序列化）。订阅变化时 LSA 立即发布，而不是等 5s/10s 周期。该字段在 LSA 签名范围内：含非空 `mcast` 的 LSA/快照会被旧版本节点拒收（重序列化丢字段后验签不匹配），所以 `multicast.snooping` 默认关闭，只在整网升级后开启；未开启时 LSA 与旧格式逐字节兼容。
 
 当前 links/prefixes 来自静态 `[[peers]]` / `dataplane.advertise`；还没有动态邻居发现和 link-down 事件。
 

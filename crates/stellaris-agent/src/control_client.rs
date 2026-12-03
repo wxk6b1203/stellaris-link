@@ -88,6 +88,7 @@ async fn run_http(
     let mut last_enroll = Instant::now() - Duration::from_secs(60);
     let mut last_manifest = Instant::now() - Duration::from_secs(60);
     let mut last_lsa = Instant::now() - Duration::from_secs(60);
+    let mut advertised_mcast = state.multicast.version();
     let mut seq = 0u64;
     loop {
         if credential_needs_renewal(&state) && last_enroll.elapsed() >= Duration::from_secs(5) {
@@ -111,7 +112,11 @@ async fn run_http(
         } else {
             rotate_controller(&bases, &mut base_index, &mut base);
         }
-        if last_lsa.elapsed() >= Duration::from_secs(10) {
+        let mcast_changed = state.multicast.version() != advertised_mcast;
+        if last_lsa.elapsed() >= Duration::from_secs(10)
+            || (mcast_changed && last_lsa.elapsed() >= Duration::from_secs(1))
+        {
+            let advertised_version = state.multicast.version();
             seq = seq.max(now_seq());
             let lsa = local_lsa(&state, seq);
             let signature = crate::lsa_auth::sign(&state.identity_secret, &state.network, &lsa);
@@ -123,6 +128,7 @@ async fn run_http(
             match request.json(&body).send().await {
                 Ok(response) if response.status().is_success() => {
                     last_lsa = Instant::now();
+                    advertised_mcast = advertised_version;
                 }
                 Ok(response) => {
                     tracing::debug!(%base, status = %response.status(), "controller rejected LSA");
@@ -257,6 +263,7 @@ async fn run_iroh(
     };
 
     let mut last_lsa = Instant::now() - Duration::from_secs(60);
+    let mut advertised_mcast = state.multicast.version();
     let mut seq = 0u64;
     loop {
         let conn = match endpoint.connect(addr.clone(), CONTROL_ALPN).await {
@@ -300,7 +307,11 @@ async fn run_iroh(
                     }
                 }
             }
-            if last_lsa.elapsed() >= Duration::from_secs(10) {
+            let mcast_changed = state.multicast.version() != advertised_mcast;
+            if last_lsa.elapsed() >= Duration::from_secs(10)
+                || (mcast_changed && last_lsa.elapsed() >= Duration::from_secs(1))
+            {
+                let advertised_version = state.multicast.version();
                 seq = seq.max(now_seq());
                 let lsa = local_lsa(&state, seq);
                 let signature = crate::lsa_auth::sign(&state.identity_secret, &state.network, &lsa);
@@ -310,7 +321,10 @@ async fn run_iroh(
                     secret: secret.clone(),
                 };
                 match request_timed(&conn, &req).await {
-                    Ok(Response::Ok { .. }) => last_lsa = Instant::now(),
+                    Ok(Response::Ok { .. }) => {
+                        last_lsa = Instant::now();
+                        advertised_mcast = advertised_version;
+                    }
                     Ok(Response::Error { code, message }) => {
                         tracing::debug!(code, message, "controller rejected LSA")
                     }
@@ -578,6 +592,9 @@ fn apply_members(
     for member in members {
         if let Ok(node) = member.node_id.parse::<NodeId>() {
             known.insert(node);
+            if node != state.node_id {
+                state.multicast.apply_remote(node, &member.mcast);
+            }
             state
                 .revoked
                 .write()
@@ -624,6 +641,10 @@ fn apply_members(
             }
         }
     }
+    // The controller snapshot is the source of truth for subscriptions too:
+    // a member that disappeared or stopped advertising a group must be
+    // removed from the local recipient table.
+    state.multicast.retain_remote(|node| known.contains(node));
     // Explicit tombstones: fence the revoked node even when this process has
     // never seen its grant and the credential has not expired yet.
     for member in revoked {
@@ -969,6 +990,9 @@ fn local_lsa(state: &AgentState, seq: u64) -> Lsa {
         prefixes,
         overlay_ip: state.local_overlay(),
         addrs: state.config.transport.advertise.clone(),
+        mcast: state
+            .multicast
+            .local_groups_for_lsa(state.config.multicast.max_groups),
     }
 }
 
@@ -981,11 +1005,13 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("stellaris-snapshot-test-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
+        // Forward slashes keep the TOML valid on Windows as well.
+        let state_dir = dir.display().to_string().replace('\\', "/");
         let toml = format!(
             r#"
 [node]
 name = "m"
-state_dir = "{}"
+state_dir = "{state_dir}"
 overlay_ip = "10.7.0.2"
 
 [network]
@@ -995,8 +1021,7 @@ cidr = "10.7.0.0/16"
 [control]
 url = "http://127.0.0.1:7800"
 {control}
-"#,
-            dir.display()
+"#
         );
         AgentState::build(Config::from_toml(&toml).unwrap()).unwrap()
     }
@@ -1169,6 +1194,7 @@ prefixes = ["192.168.50.0/24"]
             capabilities: vec!["member".into()],
             links: Vec::new(),
             last_seq: 0,
+            mcast: Vec::new(),
             revision: 5,
         };
         apply_members(&state, &[view], &[], None);
@@ -1278,5 +1304,49 @@ node_id = "{}"
             Some("10.30.0.1".parse().unwrap())
         );
         assert_eq!(agent.local_overlay(), Some("10.30.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn controller_members_sync_multicast_subscriptions() {
+        // Subscription sync only runs with snooping enabled (off by default).
+        let state = agent("[multicast]\nsnooping = true\n");
+        let node = NodeId::new([5u8; 32]);
+        let view = crate::controller::MemberView {
+            node_id: node.to_string(),
+            zone: None,
+            overlay_ip: Some("10.7.0.5".parse().unwrap()),
+            addrs: Vec::new(),
+            prefixes: Vec::new(),
+            allowed_prefixes: Vec::new(),
+            capabilities: vec!["member".into()],
+            links: Vec::new(),
+            last_seq: 1,
+            mcast: vec!["239.1.1.1".parse().unwrap()],
+            revision: 1,
+        };
+        apply_members(&state, &[view], &[], None);
+        assert_eq!(state.multicast.remote_group_count(), 1);
+        assert!(
+            state
+                .multicast
+                .remote_groups()
+                .contains_key(&"239.1.1.1".parse::<std::net::IpAddr>().unwrap())
+        );
+        // The next full snapshot removes the subscription.
+        let view = crate::controller::MemberView {
+            node_id: node.to_string(),
+            zone: None,
+            overlay_ip: Some("10.7.0.5".parse().unwrap()),
+            addrs: Vec::new(),
+            prefixes: Vec::new(),
+            allowed_prefixes: Vec::new(),
+            capabilities: vec!["member".into()],
+            links: Vec::new(),
+            last_seq: 2,
+            mcast: Vec::new(),
+            revision: 1,
+        };
+        apply_members(&state, &[view], &[], None);
+        assert_eq!(state.multicast.remote_group_count(), 0);
     }
 }

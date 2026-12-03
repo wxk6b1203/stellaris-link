@@ -7,10 +7,14 @@ set -euo pipefail
 # Optional:
 #   BIN          remote controller path (default /opt/stellaris/stellaris-controller)
 #   DIR          remote state dir (default /opt/stellaris/ha)
+#   CPORT/RPORT  controller HTTP/Raft ports (default 7801/7901)
 H1="${H1:?set H1}"; H2="${H2:?set H2}"; H3="${H3:?set H3}"
 P1="${P1:?set P1}"; P2="${P2:?set P2}"; P3="${P3:?set P3}"
 BIN="${BIN:-/opt/stellaris/stellaris-controller}"
 DIR="${DIR:-/opt/stellaris/ha}"
+# Controller HTTP and Raft ports; override to match the firewall opening.
+CPORT="${CPORT:-7801}"
+RPORT="${RPORT:-7901}"
 SECRET="controller-secret"
 RAFT_SECRET="raft-secret"
 NODE="0101010101010101010101010101010101010101010101010101010101010101"
@@ -41,12 +45,12 @@ overlay_ip = "10.250.0.$((i+1))"
 name = "physical-ha"
 cidr = "10.250.0.0/16"
 [control]
-bind = "$p:7801"
+bind = "$p:$CPORT"
 secret = "$SECRET"
 allow_unsigned_lsa = true
 raft_dir = "$DIR/n$((i+1))/raft"
 raft_id = $((i+1))
-raft_bind = "$p:7901"
+raft_bind = "$p:$RPORT"
 raft_secret = "$RAFT_SECRET"
 raft_bootstrap = $boot
 raft_tls_cert = "$DIR/tls/server.pem"
@@ -57,13 +61,13 @@ raft_tls_client_key = "$DIR/tls/server-key.pem"
 raft_tls_require_client_cert = true
 [[control.raft_peers]]
 id = 1
-addr = "$P1:7901"
+addr = "$P1:$RPORT"
 [[control.raft_peers]]
 id = 2
-addr = "$P2:7901"
+addr = "$P2:$RPORT"
 [[control.raft_peers]]
 id = 3
-addr = "$P3:7901"
+addr = "$P3:$RPORT"
 [[control.members]]
 node_id = "0101010101010101010101010101010101010101010101010101010101010101"
 overlay_ip = "10.250.0.10"
@@ -72,7 +76,7 @@ TOML
   scp -q -o BatchMode=yes "$TMP/ctrl$((i+1)).toml" "${hosts[$i]}:$DIR/ctrl$((i+1)).toml"
   ssh -o BatchMode=yes "${hosts[$i]}" "mkdir -p $DIR/n$((i+1))/state $DIR/n$((i+1))/raft; cd $DIR; nohup $BIN --config ctrl$((i+1)).toml > ctrl$((i+1)).log 2>&1 & echo \$! > ctrl$((i+1)).pid"
 done
-status(){ ssh -o BatchMode=yes "$H1" "curl -fsS --max-time 3 -H 'x-stellaris-secret: $SECRET' 'http://$1:7801/v1/status'"; }
+status(){ ssh -o BatchMode=yes "$H1" "curl -fsS --max-time 3 -H 'x-stellaris-secret: $SECRET' 'http://$1:$CPORT/v1/status'"; }
 for _ in $(seq 1 120); do
   for i in 1 2 3; do
     if status "${pips[$((i-1))]}" >/dev/null 2>&1; then
@@ -84,7 +88,7 @@ for _ in $(seq 1 120); do
 done
 [[ -n "${L:-}" ]] || { echo "FAIL: no leader" >&2; for h in "${hosts[@]}"; do ssh "$h" "tail -40 $DIR/ctrl*.log" 2>/dev/null || true; done; exit 1; }
 echo "physical leader=$L"
-MTLS_OUT=$(ssh -o BatchMode=yes "$H1" "timeout 3 openssl s_client -connect $P1:7901 -CAfile $DIR/tls/ca.pem -quiet </dev/null 2>&1" || true)
+MTLS_OUT=$(ssh -o BatchMode=yes "$H1" "timeout 3 openssl s_client -connect $P1:$RPORT -CAfile $DIR/tls/ca.pem -quiet </dev/null 2>&1" || true)
 grep -Eqi 'certificate required|handshake failure|alert|verify error' <<<"$MTLS_OUT" || {
   echo "FAIL: Raft mTLS accepted a client without a certificate" >&2
   echo "$MTLS_OUT" >&2
@@ -97,10 +101,10 @@ import json
 print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101010101010101","seq":1,"zone":None,"links":[],"prefixes":[{"prefix":"192.168.250.0/24","metric":0}],"overlay_ip":"10.250.0.10","addrs":[]}))
 PY
 )
-ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA' 'http://${pips[$((L-1))]}:7801/v1/lsa'" >/dev/null
-sleep 1
+ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA' 'http://${pips[$((L-1))]}:$CPORT/v1/lsa'" >/dev/null
+sleep 3
 for i in 1 2 3; do
-  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:$CPORT/v1/snapshot?node=$NODE&allow_stale=true'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
     echo "FAIL: replica $i snapshot missing member" >&2; exit 1; }
 done
 echo "physical snapshot ok on all 3 replicas"
@@ -122,11 +126,11 @@ import json
 print(json.dumps({"origin":"0101010101010101010101010101010101010101010101010101010101010101","seq":2,"zone":None,"links":[],"prefixes":[{"prefix":"192.168.250.0/24","metric":0}],"overlay_ip":"10.250.0.10","addrs":[]}))
 PY
 )
-ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA2' 'http://${pips[$((NL-1))]}:7801/v1/lsa'" >/dev/null
-sleep 1
+ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' -H 'content-type: application/json' -d '$LSA2' 'http://${pips[$((NL-1))]}:$CPORT/v1/lsa'" >/dev/null
+sleep 3
 for i in 1 2 3; do
   [[ "$i" == "$L" ]] && continue
-  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:7801/v1/snapshot?node=$NODE'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
+  ssh -o BatchMode=yes "$H1" "curl -fsS -H 'x-stellaris-secret: $SECRET' 'http://${pips[$((i-1))]}:$CPORT/v1/snapshot?node=$NODE&allow_stale=true'" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["node_id"]=="0101010101010101010101010101010101010101010101010101010101010101" for m in d["members"]), d' || {
     echo "FAIL: replica $i snapshot missing member after failover" >&2; exit 1; }
 done
 echo "physical failover snapshot ok on surviving replicas"

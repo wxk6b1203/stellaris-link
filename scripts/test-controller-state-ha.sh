@@ -20,7 +20,7 @@ SECRET="ctrl-secret"; ADMIN="admin-secret"; RAFT="raft-secret"
 CTRL_KEYS=""
 NODE="0202020202020202020202020202020202020202020202020202020202020202"
 status(){ curl -fsS --max-time 5 2>/dev/null -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:$((48300+$1))/v1/status"; }
-model(){ curl -fsS --max-time 5 -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:$((48300+$1))/v1/model"; }
+model(){ curl -fsS --max-time 5 -H "x-stellaris-secret: $SECRET" "http://127.0.0.1:$((48300+$1))/v1/model?allow_stale=true"; }
 leader(){
   for i in 1 2 3; do
     if status "$i" >/dev/null 2>&1; then

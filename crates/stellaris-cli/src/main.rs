@@ -33,6 +33,11 @@ enum Command {
         #[command(subcommand)]
         cmd: RouteCmd,
     },
+    /// Broadcast/multicast replication state.
+    Mcast {
+        #[command(subcommand)]
+        cmd: McastCmd,
+    },
     /// Membership credential commands (offline issuance/verification).
     Credential {
         #[command(subcommand)]
@@ -50,6 +55,12 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum PeerCmd {
     /// List configured peers.
+    List,
+}
+
+#[derive(Debug, Subcommand)]
+enum McastCmd {
+    /// Show local groups, remote subscribers and replication counters.
     List,
 }
 
@@ -180,6 +191,12 @@ async fn main() -> anyhow::Result<()> {
                 print(&v);
             }
         },
+        Command::Mcast { cmd } => match cmd {
+            McastCmd::List => {
+                let v = api.request(Method::GET, "/v1/status", None).await?;
+                print(&v["multicast"]);
+            }
+        },
         Command::Credential { cmd } => credential_cmd::run(cmd)?,
         Command::Controller { conn, cmd } => controller_cmd::run(conn, cmd).await?,
         Command::Route { cmd } => match cmd {
@@ -307,6 +324,16 @@ mod tests {
         assert!(matches!(
             parse(&["stellaris", "peer", "list"]).cmd,
             Command::Peer { cmd: PeerCmd::List }
+        ));
+    }
+
+    #[test]
+    fn parses_mcast_list() {
+        assert!(matches!(
+            parse(&["stellaris", "mcast", "list"]).cmd,
+            Command::Mcast {
+                cmd: McastCmd::List
+            }
         ));
     }
 

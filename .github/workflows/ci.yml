@@ -59,6 +59,8 @@ jobs:
         run: sudo BIN="$PWD/target/release/stellaris-agent" ./scripts/test-netns-ipv6-mtu1280.sh
       - name: netns runtime QoS and counters
         run: sudo BIN="$PWD/target/release/stellaris-agent" ./scripts/test-netns-qos-runtime.sh
+      - name: netns broadcast/multicast replication
+        run: sudo BIN="$PWD/target/release/stellaris-agent" ./scripts/test-netns-multicast.sh
       - name: OS route takeover and crash recovery
         run: sudo BIN="$PWD/target/release/stellaris-agent" ./scripts/test-linux-route-takeover.sh
       - name: Route drain grace API
