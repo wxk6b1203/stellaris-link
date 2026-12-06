@@ -1,6 +1,6 @@
 # 控制面扩展性设计：LSA 洪泛、快照体积与条件拉取
 
-> 状态：**设计稿，未实施**。压测与验收按 [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 执行；2026-12-02 评审修订见 §13。
+> 状态：**设计稿，未实施**。压测与验收按 [STRESS-TEST-PLAN.md](STRESS-TEST-PLAN.md) 执行；2026-12-02 评审修订见 §13；**1000+ 区域 controller/客户端路由/部分网格方案见 §14**。
 > 关联：[ARCHITECTURE.md](ARCHITECTURE.md)、[PROTOCOL.md](PROTOCOL.md)、[ADVANCED-ROUTING.md](ADVANCED-ROUTING.md)、[OPENRAFT-HA.md](OPENRAFT-HA.md)、[MULTICAST.md](MULTICAST.md)
 
 ## 0. 结论
@@ -77,6 +77,7 @@
 
 - 不改 `Lsa` 的结构（仍然带全部邻居）和 SPF 算法；
 - 不做分层或区域化路由，不做 iroh 数据面的改动；
+  （仅适用于 §13 的 200–500 阶段；1000+ 必须放宽，见 §14）
 - 不改变快照线性化读的默认语义（条件请求的读策略见 §5.5）。
 
 ## 3. 改造一：LSA 只在内容变化时洪泛，并按 origin 的邻居做水平分离
@@ -559,3 +560,425 @@ N=200；必须增加 §13.2/§13.3 的缓存与路由预计算，否则 304 路�
 - N=200 时每成员全量快照的 controller CPU/带宽；
 - 同一 generation 下 N 个并发请求的 controller CPU；
 - 旧 v1 成员存在时的退化曲线。
+
+---
+
+## 14. 1000+ 节点演进设计：区域 controller、客户端路由与部分网格
+
+> 本节是对 §2“不做分层/区域化路由、不做数据面改动”的修正。
+> 对 200–500 节点，§13 的缓存/ECMP 修订足够；对稳定 1000+，仅优化 controller
+> 快照不够，必须同时改控制面拓扑和数据面连接模型。
+
+### 14.1 结论
+
+1000+ 不能靠“单 controller + 全互联 + 每个成员全量路由”实现。可行组合是：
+
+1. **全局成员/认证/租约 Raft**：3 或 5 个节点，负责 membership、凭据、撤销、
+   IPAM、region 映射和全局 epoch；
+2. **区域 controller group**：每个 region 3 个 Raft 副本，负责本区域 LSA/拓扑/
+   邻居分配/区域摘要；
+3. **成员只连接有界邻居**（建议 degree 4–8），由 controller 分配邻居图；
+4. **客户端 SPF + 拓扑增量**：成员本地维护 LSDB、自己算 FIB，controller 不再
+   下发每个成员的全量 routes；
+5. **跨 region 只传播摘要**：成员只保留本 region 明细 + 其他 region 的前缀摘要；
+6. **组播需要分布树/区域范围**：当前“只复制给直连 peer、入站不二次复制”的模型
+   在部分网格下不能覆盖 1000+，必须新增树或明确限制（见 §14.8）。
+
+这个组合可以把控制面从“单点 O(N⁴) 路由计算”变成“每 region O(N_region²) 的
+拓扑分发 + 客户端本地 SPF”，同时把数据面连接数从 N² 降到 N×degree。
+
+### 14.2 为什么只改 controller 不够
+
+| 维度 | 1000 节点全互联的代价 |
+|---|---|
+| iroh 连接 | 1000×999/2 ≈ **49.95 万**条无向连接；每节点 999 个 peer |
+| 每节点 `PeerState`/连接/FIB | 千级 peer 状态、路径采样、QUIC 状态；内存和 fd 压力大 |
+| 全网建连 | 启动风暴、重连风暴；一次 controller 抖动就可能触发大量重连 |
+| LSA | 每份 LSA 带全部邻居，且洪泛到全图；拓扑变化是 N³ 级字节 |
+| 组播 | 广播/组播只复制给直连 peer，1000 节点意味着 999 份/包，且中转不复制 |
+| controller | 每成员一份全量 routes，N 个成员 = N² 路由状态；单点 CPU/带宽 |
+
+所以：
+
+- **只做 controller 分片**：控制面可能撑住，但数据面和组播仍然撑不住 1000；
+- **只做客户端 SPF**：控制面 CPU 下降，但全互联数据面的 N² 连接仍在；
+- **必须同时做区域化 + 有界邻居 + 客户端路由/摘要**。
+
+### 14.3 调研参考与结论
+
+这些不是照搬，而是用来确认 1000+ 的常见结构：
+
+- **OSPF areas / LSA N² 问题**：区域化把拓扑明细限制在区域内，区域间只传摘要；
+  全互联 LSA 洪泛的 N² 问题在 1990 年代已被系统研究。
+  [RFC 2328](https://www.rfc-editor.org/rfc/rfc2328)、
+  [Hierarchical networks and the LSA N-squared problem in OSPF](https://ieeexplore.ieee.org/document/892036)
+- **BGP route reflector**：IBGP 全互联不 scale，用 RR cluster 把全互联变成层级；
+  cluster 大小和冗余需要限制 blast radius。
+  [RFC 4456](https://www.rfc-editor.org/rfc/rfc4456)、
+  [BGP RR Deployment Considerations](https://datatracker.ietf.org/doc/draft-smith-idr-rr-deployment-considerations/)
+- **分层/分布式 SDN controller**：大网络按 domain 分区，每个 domain 一个 controller；
+  分层控制器做跨域汇总，flat 控制器做全网状态，二者是不同 trade-off。
+  [Hybrid-Hierarchical Synchronization for Resilient Large-Scale SDN](https://ieeexplore.ieee.org/abstract/document/10833646)
+- **控制面与数据面分离**：Tailscale 的 coordination service 只做密钥/策略/位置协调，
+  数据面由节点直接转发；控制面不承载用户数据，因此数据面容量随节点分布扩展。
+  [Tailscale: Control and data planes](https://tailscale.com/docs/concepts/control-data-planes)
+- **增量配置**：Istio 的 Delta xDS 只发送变化的资源，而不是每次全量重建；
+  这和本项目“LSA/拓扑增量、客户端本地应用”的方向一致。
+  [Istio Delta xDS](https://tetrate.io/blog/istio-service-mesh-delta-xds)
+- **Gossip/memberlist 的规模**：Consul 的 gossip 在数千 agent 规模可用，但成员状态
+  传播、故障检测和一致性仍有明确上限；不能把 gossip 当作线性一致的认证源。
+  [Consul scale test](https://www.hashicorp.com/de/blog/consul-scale-test-report-to-observe-gossip-stability)
+- **compact routing / 实验性方案**：Yggdrasil 用紧凑路由做大规模 mesh，但其协议和
+  成熟度不适合作为当前生产控制面的直接替代。
+  [Yggdrasil](https://yggdrasil-network.github.io/)
+
+**调研结论**：
+
+- 业界共同点不是“更大的单 controller”，而是**分层/区域 + 摘要 + 增量**；
+- 认证/成员这类强一致、低频率状态可以与高频拓扑状态分开；
+- 数据面不能假设全互联，需要有界邻居/转发节点；
+- 增量协议（xDS/LSA delta）比“全量快照 + 条件 304”更彻底，尤其当拓扑变化频繁时。
+
+### 14.4 目标架构
+
+```text
+                    ┌─────────────────────────────────────┐
+                    │ Global membership / auth Raft (3/5) │
+                    │ members, credentials, pools, epoch  │
+                    └───────────────┬─────────────────────┘
+                                    │ region map / credentials
+          ┌─────────────────────────┼─────────────────────────┐
+          │                         │                         │
+ ┌────────▼────────┐       ┌────────▼────────┐       ┌────────▼────────┐
+ │ Region A ctrl   │       │ Region B ctrl   │       │ Region C ctrl   │
+ │ Raft (3)       │       │ Raft (3)       │       │ Raft (3)       │
+ │ LSA/topology   │       │ LSA/topology   │       │ LSA/topology   │
+ └────────┬────────┘       └────────┬────────┘       └────────┬────────┘
+          │ local LSA deltas        │                         │
+   ┌──────▼──────┐            ┌─────▼──────┐            ┌─────▼──────┐
+   │ members A   │◄──border──►│ members B  │◄──border──►│ members C  │
+   │ local SPF   │  summaries │ local SPF  │            │ local SPF  │
+   │ degree 4–8  │            │ degree 4–8 │            │ degree 4–8 │
+   └─────────────┘            └────────────┘            └────────────┘
+```
+
+四个平面：
+
+1. **全局 membership/auth plane**：强一致、低频写；不参与路由计算。
+2. **区域 topology plane**：每 region 一个 Raft group；只管理本区域 LSA 和邻居图。
+3. **成员本地路由 plane**：成员维护本区域 LSDB + 其他区域摘要，自己跑 SPF/FIB。
+4. **数据面**：区域内部分网格 + 区域边界 transit 节点；不是全互联。
+
+### 14.5 Region、地址与摘要
+
+#### 14.5.1 Region 定义
+
+- 新增 `node.region`（稳定字符串/ID），membership 记录里持久化；
+- 每个 region 建议 **100–250 个节点**（按 controller/故障域/网络位置划分）；
+- 1000 节点 ≈ 5–10 个 region；
+- region 内节点尽量同 VPC/低 RTT；跨 region 走 border/transit。
+
+#### 14.5.2 地址规划
+
+保持现有 overlay `10.30.0.0/16` 可容纳 1000 节点；为支持摘要，建议按 region 分配：
+
+```text
+10.30.<region_id>.<node_id>/16      # region_id 0..255, node 0..255
+```
+
+- 每个 region 一个 /24（或更大）overlay 前缀；
+- 区域外只通告 `10.30.<region>.0/24` 的摘要，而不是每个 /32；
+- 现有扁平部署视为 `region = "default"`，地址不变；
+- IPv6 overlay 同理，按 region 分配 /64 或 /48 摘要。
+
+IPAM：
+
+- 全局 controller 持有 region→pool 映射和全局唯一分配序列；
+- 区域 controller 在 region pool 内分配，回报全局；
+- 跨 region 迁移需要释放/重分配；避免地址冲突。
+
+#### 14.5.3 Region summary
+
+新增（概念上，不要求 v1 兼容）区域摘要：
+
+```rust
+struct RegionSummary {
+    region: String,
+    generation: u64,
+    prefixes: Vec<IpNet>,        // 本 region 的 overlay 前缀
+    border_nodes: Vec<NodeId>,   // 可进入本 region 的 transit 节点
+    metric: u32,
+}
+```
+
+- 由 region controller 或 border 节点签名；
+- 成员只保留其他 region 的 summary，不保留其成员明细；
+- 跨 region 路由的下一跳是某个 border node；
+- summary 变化是低频事件，走单独的版本/条件接口。
+
+### 14.6 Controller 分片与横向扩展
+
+#### 14.6.1 全局 controller group
+
+只放**强一致、低频率**状态：
+
+- membership / credential / revocation；
+- region 映射与节点→region 分配；
+- overlay/underlay pool 与全局租约；
+- 全局 epoch、控制器 key 列表、网络配置版本。
+
+写频率：成员加入/退出、授权变更、租约续期；1000 节点在稳态下远低于拓扑事件。
+用 3 或 5 节点 Raft；不承担每成员路由计算。
+
+#### 14.6.2 区域 controller group
+
+每个 region 一个 Raft group（3 副本）：
+
+- 本区域 LSA 表、邻居图分配、区域摘要；
+- 本区域成员的 topology delta 服务；
+- 本区域 ACL/QoS/路由策略版本；
+- 区域 leader 负责写，follower 可提供缓存读（见下）。
+
+区域 controller 的写频率约为本 region 的 LSA 变化；按 200 节点、10s 上报周期，
+稳态写入很低。区域 controller 不保存其他 region 的成员明细。
+
+#### 14.6.3 读扩展
+
+- **有状态写**：每个 Raft group 只有 leader 写；
+- **只读快照/缓存**：区域 controller 的 follower 或独立 stateless snapshot cache
+  可以缓存 `(region, generation)` 的已签名拓扑/成员响应；
+- **ETag/If-None-Match** 用于增量；
+- 认证/撤销这类安全读仍走 leader 或带 lease 的 follower，不能让过期 follower
+  无限期回答“未撤销”。
+
+当前项目中的 3 个 Raft controller 是**HA 副本**，不是横向吞吐扩展：它们复制同一份
+全量模型，leader 写、follower 默认 503；增加副本只会增加 quorum 成本，不会增加
+写吞吐。要横向扩展必须按 §14.6.1/§14.6.2 **分片**，或者增加无状态的只读边缘缓存。
+
+#### 14.6.4 分片键与再平衡
+
+- 主分片键：`region`；
+- 网络/租户多时：`(network, region)`；
+- 迁移：冻结 region 的 topology generation，双写新/旧 controller，成员按
+  membership 的 region endpoint 切换；旧 controller 保留只读 grace；
+- 不能把同一个 region 的成员同时分到两个 controller 写，否则 LSA 序号和
+  generation 会分叉。
+
+#### 14.6.5 Controller 横向扩展能力表
+
+| 方式 | 扩展什么 | 不能扩展什么 |
+|---|---|---|
+| 当前 3 Raft 副本 | 故障切换、读（opt-in stale） | 单 leader 写吞吐、全量路由 CPU |
+| 同 group 加副本 | quorum 冗余 | 写吞吐；副本越多写越慢 |
+| 区域 controller 分片 | 拓扑/路由/读吞吐按 region 线性增加 | 全局 membership 写 |
+| 全局 membership 分片 | 多租户/超大成员数 | 单网络全局 epoch 的强一致成本 |
+| stateless snapshot cache | 读带宽/连接数 | 认证/撤销等强一致读 |
+
+### 14.7 客户端 SPF 与拓扑增量
+
+#### 14.7.1 不再下发每成员 routes
+
+controller 的职责从“路由服务器”变为“拓扑分发器”：
+
+- 成员从区域 controller 获取 **LSDB 初始快照 + LSA delta + region summaries**；
+- 成员本地维护 `LinkStateDb`，自己跑 SPF/FIB；
+- controller 不再为每个成员构建 routes，也不再把 N² 条路由放进快照。
+
+这和当前 P2P 链路状态模式已有的 `LinkStateDb`/`compute_routes` 可以复用，但必须
+先修 §13.3 的 ECMP：每成员一次 Dijkstra，而不是每邻居一次。
+
+#### 14.7.2 拓扑接口
+
+建议新增区域级接口（HTTP 和/或 iroh 控制流），与 membership 快照分离：
+
+```http
+GET /v1/topology?region=<id>&since=<generation>
+If-None-Match: "<region>-<generation>"
+```
+
+响应：
+
+```json
+{
+  "region": "a",
+  "generation": 42,
+  "lsas": [ ... 变化的 LSA ... ],
+  "summaries": [ ... 其他 region 的摘要 ... ]
+}
+```
+
+- `since` 是成员已应用的 generation；服务端只回增量；
+- 首次加入回本 region 全量 LSDB + 所有 summary；
+- 无变化回 304/NotModified；
+- LSA 仍由 origin 签名，成员验签；controller 只做授权和转发；
+- 大的初始同步可分页/分块，失败可重试，服务端幂等。
+
+如果不想新增 HTTP 接口，也可以复用 iroh 控制流发送 `LsaDelta` 帧；但必须保留
+“旧成员不认识的帧不能发”的能力协商规则（§3.7）。
+
+#### 14.7.3 成员本地处理
+
+1. 应用 LSA delta 到本地 `LinkStateDb`；
+2. 摘要/内容去重，忽略只有 `seq` 变化但内容相同的 LSA；
+3. 50–100ms 去抖，跑本 region SPF；
+4. 对其他 region 只保留 summary 路由（border next-hop）；
+5. 替换 FIB/OS 路由，沿用现有差异对账；
+6. 回 ACK（区域 generation），失败重试。
+
+#### 14.7.4 拓扑变化成本
+
+- 只向本 region 成员分发变化的 LSA，不向全网广播全量成员表；
+- 跨 region 只更新 summary，不传成员明细；
+- 一次 region 内变化：O(region_size²) 字节量级，而不是 O(N³)；
+- 一次 border/region 变化：只更新 summary。
+
+#### 14.7.5 FIB 规模
+
+- 本 region：最多 region_size 条 /32 + 前缀；
+- 跨 region：每 region 1–数条 summary；
+- 1000 节点、10 region 时，每节点 FIB ≈ 100–200 条本地 + 10–30 条摘要，
+  而不是 1000 条全明细；
+- 这对 TUN/FIB/OS 路由规模更友好。
+
+### 14.8 部分网格、transit 与组播
+
+#### 14.8.1 有界邻居图
+
+controller 为每个成员分配 `neighbors`（例如 4–8 个）：
+
+- region 内：环/树 + 少量随机 shortcut，保证连通和低直径；
+- region 边界：3–5 个 border/transit 节点组成 backbone；
+- 节点只连接分配到的邻居，不再 `discover_members` 全量；
+- 邻居变更走 topology generation，成员平滑切换连接；
+- 仍支持小规模全互联（配置 `topology = "full_mesh"`）。
+
+现有数据面已经支持 `transit` capability 和 TTL/转发；需要做的是：
+
+- 关闭/改造 `discover_members` 的“所有成员互连”语义；
+- 给 border/backbone 节点 `capabilities = ["transit"]`；
+- 数据面转发路径按 FIB，而不是只发给直连 peer；
+- 对源地址/前缀做 grant 校验，防 transit spoof；
+- 连接数从 O(N²) 降到 O(N×degree)。
+
+#### 14.8.2 组播：必须单独设计
+
+当前组播模型是：
+
+- 本地 TUN 入站复制给直连 peer；
+- mesh 入站只投递，不中转、不二次复制；
+- 部分网格下，未直连的成员收不到组播。
+
+1000+ 节点如果仍要求广播/组播：
+
+- 不能全量 fanout（1000 份/包）；
+- 需要**每组成员的分布树**：区域 controller 或 rendezvous 节点根据 IGMP/MLD
+  订阅计算树；
+- transit 节点在树的分支上复制，使用 `FLAG_REPLICATED` + TTL/树标记防环；
+- 每个 peer/树节点限速，按 region 限制范围；
+- 订阅同步走独立 mcast delta，不进入主 topology generation（§13.5）。
+
+**如果 1000+ 不要求跨 region 组播**，可以只允许 region 内组播，跨 region 关闭；
+这比实现全局树简单，也避免广播风暴。必须明确产品语义。
+
+### 14.9 故障、分区与一致性
+
+| 故障 | 影响 | 设计 |
+|---|---|---|
+| 全局 membership leader 丢失 | 新加入/撤销/租约续期暂停 | 3/5 Raft 选举；已有成员用缓存凭据继续数据面；凭据 TTL 内恢复 |
+| 区域 controller leader 丢失 | 本 region 拓扑更新暂停 | 区域 Raft 选举；成员保留最后 FIB；其他 region 不受影响 |
+| 区域 controller 全挂 | 本 region 新拓扑不可用 | 成员保留最后路由；border 摘要继续；controller 恢复后增量同步 |
+| border/transit 节点故障 | 跨 region 路径中断 | 每 region 多个 border；summary 多 next-hop；FIB 重收敛 |
+| 全局/区域分区 | 撤销/成员状态可能过期 | 全局 epoch + region lease；凭据 TTL；分区期间不签发新凭据；恢复后强制全量对账 |
+| 旧 controller/成员 | v1 行为 | 单 region 扁平网络继续；新拓扑需显式启用 |
+
+**一致性边界**：
+
+- membership/auth/revocation：全局强一致（或按网络分片强一致）；
+- region topology：region 内强一致；
+- 跨 region 路由：最终一致（summary 传播），有 TTL/兜底；
+- 成员 FIB：本地最终一致，失败保留旧 FIB。
+
+### 14.10 功能保持与不保持
+
+| 功能 | 1000+ 设计 |
+|---|---|
+| IPv4/IPv6 unicast overlay | ✅ 保留；本地 SPF + transit + summary |
+| ACL/QoS | ✅ 保留；按成员/区域/transit 规则 |
+| 入网认证、审批、撤销、IPAM | ✅ 保留；全局 membership/auth + region pools |
+| controller HA | ✅ 全局 + 区域 Raft |
+| direct/relay/NAT/MTU/PTB | ✅ 保留；部分网格下 transit 路径 |
+| 多 controller | ✅ 区域分片 + 读缓存；不是简单加副本 |
+| 广播/组播 | ⚠️ 当前实现不保留；需要分布树或限制 region 内；见 §14.8.2 |
+| 全成员自动发现 | ❌ 不再默认全互联；由 controller 分配有界邻居 |
+| v1 旧成员 | ✅ 单 region 扁平兼容；新区域/拓扑需升级 |
+| 静态全互联小网络 | ✅ 保留为 `topology = full_mesh` |
+| 控制面与数据面解耦 | ✅ controller 不再承载每成员路由 |
+
+### 14.11 容量估算
+
+假设 region 100–250 节点、degree 6、每节点 1 个 /32 + 少量前缀：
+
+| N | region 数 | controller 节点（全局 3 + 每 region 3） | 每节点邻居 | 每节点 FIB | 备注 |
+|---|---|---|---|---|---|
+| 200 | 1–2 | 3–9 | 6 | ~200 + summary | §13 缓存后可单 region |
+| 500 | 3–5 | 12–18 | 6 | ~150 本地 + 5 summary | 必须部分网格 |
+| 1000 | 5–10 | 18–33 | 6 | ~150 本地 + 10 summary | 推荐目标 |
+| 5000 | 20–50 | 63–153 | 6–8 | ~200 + summary | controller/运维成本显著 |
+
+- 区域 controller 的 CPU 主要随 region 内 LSA 变化，而不是全局 N；
+- 全局 membership Raft 写频率低；1000 节点不需要把 LSA 放进全局 Raft；
+- 每节点 FIB 不再需要 1000 条全明细；
+- 数据面连接数约 N×degree/2（无向），不是 N²。
+
+### 14.12 代价
+
+**工程代价（粗估，取决于是否重写数据面）**：
+
+| 阶段 | 内容 | 量级 |
+|---|---|---|
+| 0 | §13 缓存 + ECMP + 现有 controller 200–300 | 2–4 人周 |
+| 1 | 部分网格/邻居分配/transit/组播限制 | 4–8 人周 |
+| 2 | 区域 controller/全局 membership/region summary | 8–12 人周 |
+| 3 | 客户端 SPF/拓扑 delta/兼容迁移 | 6–10 人周 |
+| 4 | 组播分布树（若要保留跨 region 组播） | 4–8 人周 |
+| 5 | 1000 节点测试/混沌/运维 | 6–12 人周 |
+
+合计约 **6–10 人月**（不含产品/运维），远大于 §10 的 8–11 人日。主要成本不是写
+controller，而是：
+
+- 部分网格数据面与 transit/MTU/环路/故障收敛；
+- 区域 controller 的一致性和迁移；
+- 组播树（如果要求保留）；
+- 1000 节点测试基础设施（netns/云主机/故障注入）；
+- 混版本/回滚/容量规划。
+
+**运维代价**：
+
+- 全局 + 多 region 的 Raft/证书/端口/监控；
+- region 规划、border 容量、跨 region 带宽；
+- controller 分片再平衡和故障演练；
+- 旧 v1 网络/新 region 双轨。
+
+### 14.13 分阶段落地
+
+1. **先做 §13**：PreparedSnapshot、Arc model、ECMP 单次 Dijkstra；目标 200–300。
+2. **再做客户端 SPF + 拓扑 delta**（可以先用全 region，不做多 region）：
+   controller 只发 LSA/summary，成员本地算路由；目标 300–500。
+3. **做有界邻居/transit**：关掉全成员 `discover_members`，引入 neighbor assignment；
+   目标 500–1000。
+4. **做区域 controller/全局 membership**：region summary、分片、读缓存；
+   目标 1000+。
+5. **最后做组播树/区域限制**：明确 1000+ 组播语义。
+6. 每一阶段都要有 N=50/100/200/500 的稳态、收敛、故障和混版本测试；不要在
+   1000 节点一次性切换。
+
+### 14.14 决策点
+
+1. **是否接受部分网格/transit**：不接受则 1000+ 只能靠更大的单机/full mesh，
+   不现实。
+2. **是否接受跨 region 组播降级**：若否，必须做分布树，工程/运维成本显著增加。
+3. **全局 membership 是否按网络/租户再分片**：单网络 1000 可以先全局 3/5；
+   多租户/上万再分片。
+4. **旧 v1 网络是否允许单 region 永久保留**：建议允许；新 region 功能需升级。
+5. **是否保留 “controller 下发每成员 routes”**：1000+ 建议不保留；改为拓扑/
+   summary；若保留，只能作为小网络兼容模式。
